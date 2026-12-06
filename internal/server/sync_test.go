@@ -485,12 +485,24 @@ func TestRequestSourceTrustsOnlyConfiguredProxies(t *testing.T) {
 	if got := server.requestSource(request); got != "203.0.113.1" {
 		t.Fatalf("configured proxy source = %q", got)
 	}
+	for _, value := range []string{"::ffff:192.0.2.0/120", "::ffff:192.0.2.1/128"} {
+		server.trustedProxies, err = parseTrustedProxies(value)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := server.requestSource(request); got != "203.0.113.1" {
+			t.Fatalf("mapped proxy %q source = %q", value, got)
+		}
+	}
 	server.trustedProxies, err = parseTrustedProxies("")
 	if err != nil || server.requestSource(request) != "192.0.2.1" {
 		t.Fatal("empty trusted proxy configuration must use the peer address")
 	}
 	if _, err := parseTrustedProxies("not-a-CIDR"); err == nil {
 		t.Fatal("invalid proxy configuration was accepted")
+	}
+	if _, err := parseTrustedProxies("::ffff:192.0.2.0/95"); err == nil {
+		t.Fatal("mapped proxy prefix spanning IPv6 addresses was accepted")
 	}
 }
 

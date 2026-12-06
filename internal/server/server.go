@@ -279,6 +279,12 @@ func parseTrustedProxies(value string) ([]netip.Prefix, error) {
 		if err != nil {
 			return nil, fmt.Errorf("invalid trusted proxy CIDR %q: %w", entry, err)
 		}
+		if address := prefix.Addr(); address.Is4In6() {
+			if prefix.Bits() < 96 {
+				return nil, fmt.Errorf("mapped trusted proxy CIDR %q must have at least 96 prefix bits", entry)
+			}
+			prefix = netip.PrefixFrom(address.Unmap(), prefix.Bits()-96)
+		}
 		prefixes = append(prefixes, prefix.Masked())
 	}
 	return prefixes, nil

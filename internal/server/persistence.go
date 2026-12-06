@@ -551,6 +551,7 @@ func (s *Server) restoreRoomLocked(record roomRecord, flushedAt time.Time, offli
 		}
 	}
 	reconnectable := make(map[string]bool, len(record.Sessions))
+	pruneTokenless := !legacyRestore || len(record.Sessions) > 0
 	for _, ps := range record.Sessions {
 		if ps.Token != "" {
 			reconnectable[ps.UserID] = true
@@ -560,7 +561,7 @@ func (s *Server) restoreRoomLocked(record roomRecord, flushedAt time.Time, offli
 		if session == nil {
 			continue
 		}
-		if !legacyRestore && !reconnectable[userID] {
+		if pruneTokenless && !reconnectable[userID] {
 			// Captured mid-expiry: without a token nobody could ever resume or
 			// expire this member, so drop them now.
 			state.Users = withoutUser(state.Users, userID)
@@ -569,13 +570,13 @@ func (s *Server) restoreRoomLocked(record roomRecord, flushedAt time.Time, offli
 		session.DisconnectAt = disconnectedAt(session.DisconnectAt)
 		room.DisconnectedUsers[userID] = session
 	}
-	if !legacyRestore && room.DisconnectedUsers[state.HostID] == nil {
+	if pruneTokenless && room.DisconnectedUsers[state.HostID] == nil {
 		state.HostID = ""
 		for i := range state.Users {
 			state.Users[i].IsHost = false
 		}
 	}
-	if !legacyRestore && room.DisconnectedUsers[room.OwnerID] == nil {
+	if pruneTokenless && room.DisconnectedUsers[room.OwnerID] == nil {
 		room.OwnerID = ""
 	}
 

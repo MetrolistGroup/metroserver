@@ -103,9 +103,12 @@ source. See [configuration](../README.md#configuration).
 - Reconnect tokens contain 256 random bits. The server database uses mode 0600.
   The Metrolist session preference belongs to its secure settings registry, and
   server changes clear the saved session before using another endpoint.
-- Input has a 512 KiB wire limit and a 2 MiB decoded limit. Published queues have
-  at most 1,000 tracks within a 200 KiB estimate, leaving room metadata inside
-  the client's 256 KiB envelope limit.
+- Input has a 512 KiB wire limit and a 2 MiB decoded limit. Stored canonical
+  queues have at most 1,000 tracks within a 200 KiB estimate. The recipient's
+  rickroll policy can insert one additional track after those checks, so a
+  published queue can contain 1,001 tracks and exceed that estimate. Clients
+  must enforce their own envelope and decoded limits rather than treating
+  the stored-queue budget as a received-queue limit.
 - Room capacity, pending admissions, suggestions and per-user suggestions are
   bounded. Full repair snapshots are throttled. A slow client's outbound
   backlog is bounded and closes the connection instead of silently dropping

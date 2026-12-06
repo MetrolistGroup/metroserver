@@ -294,6 +294,48 @@ func TestLoadStateDropsMembersWithoutReconnectTokens(t *testing.T) {
 	}
 }
 
+func TestLoadLegacyStateDropsTokenlessMembersWithSavedSessions(t *testing.T) {
+	server := testServer()
+	t.Cleanup(server.Close)
+	var err error
+	server.database, err = openDatabase(filepath.Join(t.TempDir(), DefaultDatabaseFile))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = server.database.Close() })
+	now := time.Now()
+	state := PersistentState{
+		ServerShutdownTime: now,
+		Rooms: []PersistentRoom{{
+			Code: "ROOM1234", HostID: "host",
+			State: &RoomState{RoomCode: "ROOM1234", HostID: "host", Users: []UserInfo{{UserID: "host", IsHost: true}, {UserID: "orphan"}}},
+			DisconnectedUsers: map[string]*Session{
+				"host":   {UserID: "host", RoomCode: "ROOM1234", IsHost: true, DisconnectAt: now},
+				"orphan": {UserID: "orphan", RoomCode: "ROOM1234", DisconnectAt: now},
+			},
+		}},
+		Sessions: []PersistentSession{{Token: "host-token", UserID: "host", RoomCode: "ROOM1234", IsHost: true, DisconnectAt: now}},
+	}
+	data, err := json.Marshal(state)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := server.database.saveServerState(data); err != nil {
+		t.Fatal(err)
+	}
+	if err := server.LoadState(); err != nil {
+		t.Fatal(err)
+	}
+	room := server.rooms["ROOM1234"]
+	if len(room.DisconnectedUsers) != 1 || room.DisconnectedUsers["host"] == nil || len(room.State.Users) != 1 || server.sessions["host-token"] == nil {
+		t.Fatalf("legacy restore retained a tokenless member or lost the host: %#v", room)
+	}
+	server.cleanupExpiredSessionsOnce(time.Now().Add(ReconnectGracePeriod + time.Second))
+	if len(room.DisconnectedUsers) != 0 {
+		t.Fatal("legacy members could not expire after restore")
+	}
+}
+
 func TestMalformedDatabaseStateIsNotConsumed(t *testing.T) {
 	server := testServer()
 	var err error
