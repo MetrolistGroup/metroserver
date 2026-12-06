@@ -108,6 +108,55 @@ func TestPlaybackActionRemainingPositionAndVolumeBranches(t *testing.T) {
 	}
 }
 
+func TestPlaybackBroadcastUsesValidatedRoomState(t *testing.T) {
+	server, host, guest, room := playbackTestRoom()
+	t.Cleanup(server.Close)
+	server.handlePlaybackAction(host, encodeTestPayload(t, MsgTypePlaybackAction, &PlaybackActionPayload{
+		Action: ActionPlay, Position: 250,
+		TrackInfo: &TrackInfo{ID: "unused", Title: strings.Repeat("x", MaxTrackTitleLength+1)},
+		Queue:     []TrackInfo{{ID: "unused", Title: "Unused"}}, Volume: math.NaN(),
+	}))
+	response := requirePlaybackMessage(t, guest, ActionPlay)
+	if response.TrackInfo != nil || len(response.Queue) != 0 || response.Volume != float32(room.State.Volume) {
+		t.Fatalf("broadcast retained unrelated input: %#v", response)
+	}
+	if response.TrackId != "current" || response.Position != 250 {
+		t.Fatalf("broadcast lost the authoritative track or position: %#v", response)
+	}
+	drainTypes(t, host)
+	server.handlePlaybackAction(host, encodeTestPayload(t, MsgTypePlaybackAction, &PlaybackActionPayload{
+		Action: ActionQueueRemove, TrackID: strings.Repeat("x", MaxTrackIDLength+1),
+	}))
+	requireTestError(t, host, "invalid_track_id")
+}
+
+func TestRejectedPlaybackActionPreservesState(t *testing.T) {
+	server, host, _, room := playbackTestRoom()
+	t.Cleanup(server.Close)
+	room.State.QueueTitle = "Original"
+	room.LastHostSequence = 5
+	queue := make([]TrackInfo, 100)
+	for i := range queue {
+		queue[i] = TrackInfo{ID: fmt.Sprint(i), Title: "Title", Thumbnail: strings.Repeat("x", MaxTrackURLLength)}
+	}
+	before := cloneRoomState(room.State)
+	server.handlePlaybackAction(host, encodeTestPayload(t, MsgTypePlaybackAction, &PlaybackActionPayload{
+		Action: ActionChangeTrack, TrackInfo: &TrackInfo{ID: "next", Title: "Next"},
+		Queue: queue, QueueTitle: "Rejected", HostSequence: 10,
+	}))
+	requireTestError(t, host, "queue_too_large")
+	if !reflect.DeepEqual(room.State, before) || room.LastHostSequence != 5 {
+		t.Fatalf("rejected action changed room state or sequence: %#v / %d", room.State, room.LastHostSequence)
+	}
+	server.handlePlaybackAction(host, encodeTestPayload(t, MsgTypePlaybackAction, &PlaybackActionPayload{
+		Action: ActionSeek, Position: 500, HostSequence: 6,
+	}))
+	requirePlaybackMessage(t, host, ActionSeek)
+	if room.State.Position != 500 || room.LastHostSequence != 6 {
+		t.Fatal("valid action after rejection was not accepted")
+	}
+}
+
 func TestPlaybackActionChangeTrackSendsTransitionSequence(t *testing.T) {
 	server, host, guest, room := playbackTestRoom()
 	room.State.IsPlaying = true

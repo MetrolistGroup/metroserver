@@ -9,6 +9,7 @@ import (
 	mathrand "math/rand"
 	"net"
 	"net/http"
+	"net/netip"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -79,6 +80,7 @@ type Server struct {
 	startTime       time.Time                // Track when server started for room retention logic
 	sources         map[string]int           // open connections per source address
 	roomCreates     map[string]*sourceWindow // room creations per source address
+	trustedProxies  []netip.Prefix
 	stop            chan struct{}
 	stopOnce        sync.Once
 	pumps           sync.WaitGroup // read pumps, so shutdown can wait for disconnect cleanup
@@ -148,9 +150,6 @@ func NewServer(logger *zap.Logger) *Server {
 		sessions: make(map[string]*Session),
 		clients:  make(map[*Client]bool),
 		upgrader: websocket.Upgrader{
-			CheckOrigin: func(r *http.Request) bool {
-				return true
-			},
 			ReadBufferSize:  4096,
 			WriteBufferSize: 4096,
 		},
@@ -161,6 +160,7 @@ func NewServer(logger *zap.Logger) *Server {
 		startTime:       time.Now(),
 		sources:         make(map[string]int),
 		roomCreates:     make(map[string]*sourceWindow),
+		trustedProxies:  []netip.Prefix{netip.MustParsePrefix("127.0.0.0/8"), netip.MustParsePrefix("::1/128")},
 		stop:            make(chan struct{}),
 		persisted:       make(map[string][]byte),
 	}
@@ -222,14 +222,8 @@ func (s *Server) generateUserID() string {
 func (s *Server) generateSessionToken() string {
 	// Use crypto/rand for secure token generation
 	b := make([]byte, 32)
-	if _, err := rand.Read(b); err != nil {
-		s.logger.Error("Failed to generate secure token", zap.Error(err))
-		// Fallback to less secure but functional token
-		s.rngMu.Lock()
-		tokenNum := s.rng.Intn(1000000)
-		s.rngMu.Unlock()
-		return fmt.Sprintf("token_%d_%d", time.Now().UnixNano(), tokenNum)
-	}
+	// Go 1.24+ terminates the process if secure randomness is unavailable.
+	_, _ = rand.Read(b)
 	return hex.EncodeToString(b)
 }
 
@@ -251,17 +245,49 @@ func (s *Server) releaseConnectionSlot() {
 	}
 }
 
-// requestSource identifies where a connection comes from. Production runs
-// behind Cloudflare Tunnel, which reports the real client in CF-Connecting-IP.
-func requestSource(r *http.Request) string {
-	if ip := strings.TrimSpace(r.Header.Get("CF-Connecting-IP")); ip != "" {
-		return ip
-	}
+// Only configured proxies may supply the client address used by rate limits.
+func (s *Server) requestSource(r *http.Request) string {
 	host, _, err := net.SplitHostPort(r.RemoteAddr)
 	if err != nil {
 		return r.RemoteAddr
 	}
-	return host
+	peer, err := netip.ParseAddr(host)
+	if err != nil {
+		return host
+	}
+	peer = peer.Unmap()
+	for _, prefix := range s.trustedProxies {
+		if prefix.Contains(peer) {
+			forwarded, err := netip.ParseAddr(strings.TrimSpace(r.Header.Get("CF-Connecting-IP")))
+			if err == nil && forwarded.Zone() == "" {
+				return forwarded.Unmap().String()
+			}
+			break
+		}
+	}
+	return peer.String()
+}
+
+func parseTrustedProxies(value string) ([]netip.Prefix, error) {
+	var prefixes []netip.Prefix
+	for _, entry := range strings.Split(value, ",") {
+		entry = strings.TrimSpace(entry)
+		if entry == "" {
+			continue
+		}
+		prefix, err := netip.ParsePrefix(entry)
+		if err != nil {
+			return nil, fmt.Errorf("invalid trusted proxy CIDR %q: %w", entry, err)
+		}
+		if address := prefix.Addr(); address.Is4In6() {
+			if prefix.Bits() < 96 {
+				return nil, fmt.Errorf("mapped trusted proxy CIDR %q must have at least 96 prefix bits", entry)
+			}
+			prefix = netip.PrefixFrom(address.Unmap(), prefix.Bits()-96)
+		}
+		prefixes = append(prefixes, prefix.Masked())
+	}
+	return prefixes, nil
 }
 
 func (s *Server) acquireSource(source string) bool {
@@ -318,7 +344,7 @@ func (s *Server) handleWebSocket(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "server at connection capacity", http.StatusServiceUnavailable)
 		return
 	}
-	source := requestSource(r)
+	source := s.requestSource(r)
 	if !s.acquireSource(source) {
 		http.Error(w, "too many connections", http.StatusTooManyRequests)
 		return
@@ -477,6 +503,8 @@ func (s *Server) handlePing(c *Client, payload []byte, receivedAt int64) {
 	}
 	var snapshot *SyncStatePayload
 	if room := c.currentRoom(); room != nil && (p.HasPosition || p.HasStateHash) {
+		room.syncMu.Lock()
+		defer room.syncMu.Unlock()
 		room.mu.RLock()
 		if room.Clients[c.clientID()] == c {
 			state := room.State

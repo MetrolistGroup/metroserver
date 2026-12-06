@@ -23,6 +23,12 @@ func Run() {
 	defer logger.Sync()
 
 	server := NewServer(logger)
+	if value, configured := os.LookupEnv("TRUSTED_PROXY_CIDRS"); configured {
+		server.trustedProxies, err = parseTrustedProxies(value)
+		if err != nil {
+			logger.Fatal("Failed to configure trusted proxies", zap.Error(err))
+		}
+	}
 
 	// User-Agent policy (block / advertise Metrolist / rickroll freeloaders).
 	policyFile := os.Getenv("UA_POLICY_FILE")

@@ -160,6 +160,116 @@ func TestHandleClientDisconnectDoesNotRemoveReplacementClient(t *testing.T) {
 	}
 }
 
+func TestExpiredSessionDoesNotRemoveNewerDisconnect(t *testing.T) {
+	server, room, host, guest := roomTestFixture()
+	t.Cleanup(server.Close)
+	guest.setSessionToken("guest-token")
+	server.handleClientDisconnect(guest)
+	receiveTestMessage(t, host, nil)
+	current := room.DisconnectedUsers["guest"]
+	expired := *current
+	expired.DisconnectAt = current.DisconnectAt.Add(-ReconnectGracePeriod - time.Second)
+	room.PendingSuggestions["suggestion"] = &Suggestion{ID: "suggestion", FromUserID: "guest"}
+
+	server.expireSession(room, &expired, true)
+
+	if room.DisconnectedUsers["guest"] != current || server.sessions["guest-token"] != current {
+		t.Fatal("old expiry removed the newer disconnected session")
+	}
+	if len(room.State.Users) != 2 || room.PendingSuggestions["suggestion"] == nil || len(host.Send) != 0 {
+		t.Fatal("old expiry changed the newer member's room state")
+	}
+}
+
+func TestReconnectRequiresMatchingDisconnectedSession(t *testing.T) {
+	for _, stale := range []bool{false, true} {
+		name := "restored copy"
+		if stale {
+			name = "stale disconnect"
+		}
+		t.Run(name, func(t *testing.T) {
+			server, room, host, guest := roomTestFixture()
+			t.Cleanup(server.Close)
+			guest.setSessionToken("guest-token")
+			server.handleClientDisconnect(guest)
+			receiveTestMessage(t, host, nil)
+			current := room.DisconnectedUsers["guest"]
+			indexed := *current
+			if stale {
+				indexed.DisconnectAt = current.DisconnectAt.Add(-time.Second)
+			}
+			server.sessions["guest-token"] = &indexed
+
+			returning := newClient("returning", nil)
+			server.handleReconnect(returning, encodeTestPayload(t, MsgTypeReconnect, &ReconnectPayload{SessionToken: "guest-token"}))
+
+			if stale {
+				receiveLifecycleError(t, returning, "session_not_found")
+				if returning.currentRoom() != nil || room.DisconnectedUsers["guest"] != current {
+					t.Fatal("stale token changed the newer disconnected member")
+				}
+				return
+			}
+			if got := receiveTestMessage(t, returning, nil); got != MsgTypeReconnected || room.Clients["guest"] != returning {
+				t.Fatalf("restored session copy failed to reconnect: %q", got)
+			}
+		})
+	}
+}
+
+func TestReconnectHostPolicyUsesCurrentRole(t *testing.T) {
+	t.Run("live host remains connected after denial", func(t *testing.T) {
+		server, room, host, _ := roomTestFixture()
+		t.Cleanup(server.Close)
+		host.setSessionToken("host-token")
+		server.clients[host] = true
+		returning := markTier(newClient("returning", nil), uaAdvert)
+
+		server.handleReconnect(returning, encodeTestPayload(t, MsgTypeReconnect, &ReconnectPayload{SessionToken: "host-token"}))
+
+		receiveLifecycleError(t, returning, "host_not_allowed")
+		if host.isClosed() || host.currentRoom() != room || room.Host != host || room.Clients["host"] != host {
+			t.Fatal("denied replacement disconnected the active host")
+		}
+		if len(room.DisconnectedUsers) != 0 || len(server.sessions) != 0 {
+			t.Fatal("denied replacement published a disconnected host session")
+		}
+	})
+
+	t.Run("former host may reconnect as guest", func(t *testing.T) {
+		server, room, host, guest := roomTestFixture()
+		t.Cleanup(server.Close)
+		guest.setSessionToken("guest-token")
+		server.handleClientDisconnect(guest)
+		receiveTestMessage(t, host, nil)
+		room.DisconnectedUsers["guest"].IsHost = true
+		returning := markTier(newClient("returning", nil), uaAdvert)
+
+		server.handleReconnect(returning, encodeTestPayload(t, MsgTypeReconnect, &ReconnectPayload{SessionToken: "guest-token"}))
+
+		var response pb.ReconnectedPayload
+		if got := receiveTestMessage(t, returning, &response); got != MsgTypeReconnected || response.IsHost || room.Host != host {
+			t.Fatalf("former host could not return as a guest: type=%q response=%#v", got, &response)
+		}
+	})
+
+	t.Run("host seat overrides outdated guest flag", func(t *testing.T) {
+		server, room, host, _ := roomTestFixture()
+		t.Cleanup(server.Close)
+		host.setSessionToken("host-token")
+		server.handleClientDisconnect(host)
+		room.DisconnectedUsers["host"].IsHost = false
+		returning := markTier(newClient("returning", nil), uaAdvert)
+
+		server.handleReconnect(returning, encodeTestPayload(t, MsgTypeReconnect, &ReconnectPayload{SessionToken: "host-token"}))
+
+		receiveLifecycleError(t, returning, "host_not_allowed")
+		if returning.currentRoom() != nil || room.State.HostID != "host" || room.DisconnectedUsers["host"] == nil {
+			t.Fatal("ineligible reconnect changed the reserved host seat")
+		}
+	})
+}
+
 func TestHandleReconnectGuest(t *testing.T) {
 	server := testServer()
 	host := newClient("host", nil)

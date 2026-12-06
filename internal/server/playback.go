@@ -158,6 +158,10 @@ func (s *Server) handlePlaybackAction(c *Client, payload []byte) {
 		c.sendError(s.logger, "missing_action", "Action is required")
 		return
 	}
+	if p.TrackID != "" && !validTrackID(p.TrackID) {
+		c.sendError(s.logger, "invalid_track_id", "Track ID is invalid")
+		return
+	}
 	p.QueueTitle = sanitizeString(p.QueueTitle, MaxTrackTitleLength)
 
 	room.syncMu.Lock()
@@ -178,7 +182,6 @@ func (s *Server) handlePlaybackAction(c *Client, payload []byte) {
 			c.sendError(s.logger, "stale_action", "Playback action is older than one already applied")
 			return
 		}
-		room.LastHostSequence = p.HostSequence
 	}
 	rttMs := c.roundTripMs()
 	switch p.Action {
@@ -250,7 +253,6 @@ func (s *Server) handlePlaybackAction(c *Client, payload []byte) {
 		queue := advanceQueue(room.State.Queue, p.TrackInfo.ID)
 		if len(p.Queue) > 0 || p.ReplaceQueue {
 			queue = sanitizeQueue(p.Queue)
-			room.State.QueueTitle = p.QueueTitle
 		}
 		if queueWireSize(queue) > MaxQueueBytes {
 			room.mu.Unlock()
@@ -258,6 +260,9 @@ func (s *Server) handlePlaybackAction(c *Client, payload []byte) {
 			return
 		}
 		room.State.Queue = queue
+		if len(p.Queue) > 0 || p.ReplaceQueue {
+			room.State.QueueTitle = p.QueueTitle
+		}
 		room.State.CurrentTrack = cloneTrackInfo(p.TrackInfo)
 		room.State.Position = 0
 		room.State.IsPlaying = false
@@ -366,6 +371,16 @@ func (s *Server) handlePlaybackAction(c *Client, payload []byte) {
 	if p.Action == ActionChangeTrack || p.Action == ActionQueueAdd || p.Action == ActionQueueRemove ||
 		p.Action == ActionQueueClear || p.Action == ActionSyncQueue {
 		p.Queue = append([]TrackInfo(nil), room.State.Queue...)
+	} else {
+		p.Queue = nil
+	}
+	if p.Action != ActionChangeTrack && p.Action != ActionQueueAdd && p.Action != ActionUpdateTrack {
+		p.TrackInfo = nil
+	}
+	p.Position = livePlaybackPosition(room.State, nowMs)
+	p.Volume = room.State.Volume
+	if p.HostSequence > 0 {
+		room.LastHostSequence = p.HostSequence
 	}
 
 	room.State.Revision++

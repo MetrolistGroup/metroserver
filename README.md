@@ -39,6 +39,16 @@ curl -H 'Authorization: Bearer replace-me' http://localhost:8080/uas
 
 `PORT` sets the HTTP/WebSocket port. It defaults to `8080`.
 
+`TRUSTED_PROXY_CIDRS` is a comma-separated list of proxy address ranges allowed
+to supply `CF-Connecting-IP` for connection and room-creation limits. It defaults
+to loopback addresses for a local Cloudflare Tunnel. Set the connector's address
+range when it runs in another container or host. An explicitly empty value
+disables forwarded addresses. Other peers use their socket address, and invalid
+forwarded addresses are ignored. Only trust proxies that replace this header.
+
+Native clients can connect without an `Origin` header. Requests with an `Origin`
+must match the server host.
+
 `UA_POLICY_FILE` points at a JSON User-Agent policy. Every client gets normal
 service unless a rule names it: `block` refuses the connection, `advert` replaces
 the queue title with an ad, and `rickroll` does that and slips Never Gonna Give

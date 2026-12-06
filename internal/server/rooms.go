@@ -33,6 +33,8 @@ func (s *Server) handleSuggestTrack(c *Client, payload []byte) {
 
 	clientID := c.clientID()
 	username := c.userName()
+	room.syncMu.Lock()
+	defer room.syncMu.Unlock()
 	room.mu.Lock()
 
 	if room.Clients[clientID] != c {
@@ -452,7 +454,16 @@ func (s *Server) handleJoinRoom(c *Client, payload []byte) {
 
 	s.mu.RLock()
 	room, exists := s.rooms[p.RoomCode]
+	s.mu.RUnlock()
 	if !exists || room == nil {
+		c.sendError(s.logger, "room_not_found", "Room not found")
+		return
+	}
+
+	room.syncMu.Lock()
+	defer room.syncMu.Unlock()
+	s.mu.RLock()
+	if s.rooms[p.RoomCode] != room {
 		s.mu.RUnlock()
 		c.sendError(s.logger, "room_not_found", "Room not found")
 		return

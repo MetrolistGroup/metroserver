@@ -453,7 +453,8 @@ func (s *Server) LoadState() error {
 	if err != nil {
 		return err
 	}
-	if len(records) == 0 && fromLegacy {
+	legacyRestore := len(records) == 0 && fromLegacy
+	if legacyRestore {
 		records, flushedAt = legacy, legacyShutdown
 	}
 	if len(records) == 0 {
@@ -471,7 +472,7 @@ func (s *Server) LoadState() error {
 
 	s.mu.Lock()
 	for _, record := range records {
-		s.restoreRoomLocked(record, flushedAt, offline, now)
+		s.restoreRoomLocked(record, flushedAt, offline, now, legacyRestore)
 	}
 	s.mu.Unlock()
 
@@ -499,7 +500,7 @@ func (s *Server) LoadState() error {
 	return nil
 }
 
-func (s *Server) restoreRoomLocked(record roomRecord, flushedAt time.Time, offline time.Duration, now time.Time) {
+func (s *Server) restoreRoomLocked(record roomRecord, flushedAt time.Time, offline time.Duration, now time.Time, legacyRestore bool) {
 	persistentRoom := record.Room
 	if persistentRoom.State == nil {
 		s.logger.Warn("Skipping restored room without state", zap.String("code", persistentRoom.Code))
@@ -550,6 +551,7 @@ func (s *Server) restoreRoomLocked(record roomRecord, flushedAt time.Time, offli
 		}
 	}
 	reconnectable := make(map[string]bool, len(record.Sessions))
+	pruneTokenless := !legacyRestore || len(record.Sessions) > 0
 	for _, ps := range record.Sessions {
 		if ps.Token != "" {
 			reconnectable[ps.UserID] = true
@@ -559,7 +561,7 @@ func (s *Server) restoreRoomLocked(record roomRecord, flushedAt time.Time, offli
 		if session == nil {
 			continue
 		}
-		if !reconnectable[userID] && len(record.Sessions) > 0 {
+		if pruneTokenless && !reconnectable[userID] {
 			// Captured mid-expiry: without a token nobody could ever resume or
 			// expire this member, so drop them now.
 			state.Users = withoutUser(state.Users, userID)
@@ -568,6 +570,15 @@ func (s *Server) restoreRoomLocked(record roomRecord, flushedAt time.Time, offli
 		session.DisconnectAt = disconnectedAt(session.DisconnectAt)
 		room.DisconnectedUsers[userID] = session
 	}
+	if pruneTokenless && room.DisconnectedUsers[state.HostID] == nil {
+		state.HostID = ""
+		for i := range state.Users {
+			state.Users[i].IsHost = false
+		}
+	}
+	if pruneTokenless && room.DisconnectedUsers[room.OwnerID] == nil {
+		room.OwnerID = ""
+	}
 
 	for userID := range room.PendingNotices {
 		if _, away := room.DisconnectedUsers[userID]; !away {
@@ -575,11 +586,11 @@ func (s *Server) restoreRoomLocked(record roomRecord, flushedAt time.Time, offli
 		}
 	}
 
-	if persistentRoom.HostDisconnectedAt != nil {
+	if state.HostID != "" && persistentRoom.HostDisconnectedAt != nil {
 		hostDisconnectedAt := persistentRoom.HostDisconnectedAt.Add(offline)
 		room.HostDisconnectedAt = &hostDisconnectedAt
-	} else if persistentRoom.HostID != "" {
-		if hostSession, exists := room.DisconnectedUsers[persistentRoom.HostID]; exists {
+	} else if state.HostID != "" {
+		if hostSession, exists := room.DisconnectedUsers[state.HostID]; exists {
 			hostDisconnectedAt := hostSession.DisconnectAt
 			room.HostDisconnectedAt = &hostDisconnectedAt
 		}
