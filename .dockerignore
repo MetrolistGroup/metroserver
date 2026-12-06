@@ -1,9 +1,12 @@
 .git
 .github
 .gitignore
+/target
 /metroserver
+.zvec-grep
 README.md
 LICENSE
+docs
 .DS_Store
 *.swp
 *.swo
@@ -13,5 +16,7 @@ LICENSE
 *.iml
 /.cortexkit
 **/server_state.json
+*.db
+*.db-*
+*.db.*
 /coverage.out
-/cmd/metroserver/metroserver
