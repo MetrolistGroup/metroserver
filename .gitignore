@@ -4,3 +4,4 @@ proto/listentogether.pb.go
 server_state.json
 metroserver.db*
 coverage.out
+/target/
