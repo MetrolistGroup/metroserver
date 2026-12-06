@@ -173,7 +173,7 @@ pub fn queue_fnv1a(queue: &[Arc<TrackRecord>]) -> u32 {
     let mut hash = 0x811c9dc5u32;
     for track in queue {
         for byte in track
-            .id
+            .id()
             .as_bytes()
             .iter()
             .copied()

@@ -570,7 +570,7 @@ impl Server {
                 .collect();
             if let Some(existing) = mine
                 .iter()
-                .find(|s| s.track.as_ref().is_some_and(|t| t.id == track.id))
+                .find(|s| s.track.as_ref().is_some_and(|t| t.id() == track.id()))
             {
                 if !client.has_feature(FeatureFlags::SUGGESTION_ACK) {
                     return Err(error(
@@ -654,15 +654,15 @@ impl Server {
                 if inner
                     .state
                     .current_track()
-                    .is_some_and(|t| t.id == track.id)
-                    || inner.state.queue().iter().any(|t| t.id == track.id)
+                    .is_some_and(|t| t.id() == track.id())
+                    || inner.state.queue().iter().any(|t| t.id() == track.id())
                 {
                     return Err(error(
                         "duplicate_track",
                         "Track is already playing or queued",
                     ));
                 }
-                let mut info = track.info().clone();
+                let mut info = track.to_info();
                 info.suggested_by = suggestion.from_username.clone();
                 let track = TrackRecord::from_persisted(info);
                 if inner

@@ -46,8 +46,9 @@ pub struct RoomInner {
 }
 impl RoomInner {
     pub fn active(&self, client: &Arc<Client>) -> bool {
+        let identity = client.identity.read();
         self.clients
-            .get(&client.id())
+            .get(identity.id.as_str())
             .is_some_and(|c| Arc::ptr_eq(c, client))
     }
     pub fn is_host(&self, client: &Arc<Client>) -> bool {
@@ -124,6 +125,7 @@ pub struct Server {
     pub(crate) removed_count: AtomicUsize,
     next_id: AtomicU64,
     flush_gate: AsyncMutex<()>,
+    flushed_queues: Mutex<HashMap<u64, std::sync::Weak<QueueRecord>>>,
     last_flush: AtomicI64,
     pub clients_changed: Notify,
 }
@@ -184,6 +186,7 @@ impl Server {
             removed_count: AtomicUsize::new(0),
             next_id: AtomicU64::new(1),
             flush_gate: AsyncMutex::new(()),
+            flushed_queues: Mutex::default(),
             last_flush: AtomicI64::new(wall_ms()),
             clients_changed: Notify::new(),
         })
@@ -218,6 +221,7 @@ impl Server {
         }
     }
     pub(crate) fn mark_removed(&self, room: &Room) {
+        self.flushed_queues.lock().remove(&room.incarnation);
         let mut removed = self.removed_rooms.lock();
         removed.push(RoomTombstone {
             code: room.code.clone(),
@@ -449,6 +453,7 @@ pub fn generate_room_code() -> String {
 struct PersistenceSnapshot {
     room: Arc<Room>,
     generation: u64,
+    queue_changed: bool,
     state: RoomState,
     owner_id: String,
     track_revision: u64,
@@ -459,12 +464,12 @@ struct PersistenceSnapshot {
     sessions: Vec<PersistentSession>,
 }
 impl PersistenceSnapshot {
-    fn record(&self) -> PersistentRoomRecord {
-        let mut state = PersistentRoomState::from(&self.state);
+    fn record(self) -> PersistentRoomRecord {
+        let mut state = PersistentRoomState::into_metadata(self.state);
         for user in &mut state.users {
             user.is_connected = false;
         }
-        let mut disconnected = self.disconnected.clone();
+        let mut disconnected = self.disconnected;
         for session in &self.sessions {
             disconnected
                 .entry(session.user_id.clone())
@@ -479,20 +484,20 @@ impl PersistenceSnapshot {
         }
         let pending_notices = self
             .notices
-            .iter()
+            .into_iter()
             .map(|(id, notices)| {
                 (
-                    id.clone(),
+                    id,
                     notices
-                        .iter()
+                        .into_iter()
                         .map(|notice| match notice {
                             PendingNotice::Approved {
                                 suggestion_id,
                                 track,
                             } => PersistentNotice {
                                 msg_type: MSG_TYPE_SUGGESTION_APPROVED.into(),
-                                suggestion_id: suggestion_id.clone(),
-                                track: track.as_ref().map(|t| t.info().clone()),
+                                suggestion_id,
+                                track: track.as_ref().map(|t| t.to_info()),
                                 reason: String::new(),
                             },
                             PendingNotice::Rejected {
@@ -500,22 +505,22 @@ impl PersistenceSnapshot {
                                 reason,
                             } => PersistentNotice {
                                 msg_type: MSG_TYPE_SUGGESTION_REJECTED.into(),
-                                suggestion_id: suggestion_id.clone(),
+                                suggestion_id,
                                 track: None,
-                                reason: reason.clone(),
+                                reason,
                             },
                         })
                         .collect(),
                 )
             })
             .collect();
-        let mut sessions = self.sessions.clone();
+        let mut sessions = self.sessions;
         sessions.sort_by(|a, b| a.token.cmp(&b.token));
         PersistentRoomRecord {
             room: PersistentRoom {
                 code: self.room.code.clone(),
-                host_id: self.state.host_id.clone(),
-                owner_id: self.owner_id.clone(),
+                host_id: state.host_id.clone(),
+                owner_id: self.owner_id,
                 track_revision: self.track_revision,
                 state: Some(state),
                 disconnected_users: disconnected
@@ -524,12 +529,12 @@ impl PersistenceSnapshot {
                     .collect(),
                 pending_suggestions: self
                     .suggestions
-                    .iter()
+                    .into_iter()
                     .map(|s| PersistentSuggestion {
-                        id: s.id.clone(),
-                        from_user_id: s.from_user_id.clone(),
-                        from_username: s.from_username.clone(),
-                        track: s.track.as_ref().map(|t| t.info().clone()),
+                        id: s.id,
+                        from_user_id: s.from_user_id,
+                        from_username: s.from_username,
+                        track: s.track.as_ref().map(|t| t.to_info()),
                     })
                     .collect(),
                 host_disconnected_at: self.host_disconnected_at,
@@ -600,6 +605,13 @@ impl Server {
                     Some(PersistenceSnapshot {
                         room: room.clone(),
                         generation: room.persist_gen.load(Ordering::Acquire),
+                        queue_changed: self
+                            .flushed_queues
+                            .lock()
+                            .get(&room.incarnation)
+                            .is_none_or(|queue| {
+                                !queue.ptr_eq(&Arc::downgrade(inner.state.queue()))
+                            }),
                         state: inner.state.clone(),
                         owner_id: inner.owner_id.clone(),
                         track_revision: inner.track_revision,
@@ -615,20 +627,32 @@ impl Server {
         };
         let acknowledged = snapshots
             .iter()
-            .map(|s| (s.room.clone(), s.generation))
+            .map(|s| (s.room.clone(), s.generation, s.state.queue().clone()))
             .collect::<Vec<_>>();
         let now = wall_ms();
         let store = self.store.clone();
         tokio::task::spawn_blocking(move || {
+            let mut queues = Vec::new();
             let changed = snapshots
-                .iter()
+                .into_iter()
                 .map(|snapshot| {
-                    serde_json::to_vec(&snapshot.record())
-                        .map(|bytes| (snapshot.room.code.clone(), bytes))
-                        .map_err(|e| StoreError(format!("failed to encode room state: {e}")))
+                    if snapshot.queue_changed {
+                        queues.push((
+                            snapshot.room.code.clone(),
+                            wire::encode_envelope(
+                                "",
+                                snapshot.state.queue().encode_repeated(5),
+                                0,
+                                true,
+                            )
+                            .to_vec(),
+                        ));
+                    }
+                    let code = snapshot.room.code.clone();
+                    crate::persistence::encode(snapshot.record()).map(|bytes| (code, bytes))
                 })
                 .collect::<Result<Vec<_>, _>>()?;
-            store.flush_rooms(changed, removed, now)
+            store.flush_room_parts(changed, removed, now, queues)
         })
         .await
         .map_err(|e| StoreError(format!("state flush worker failed: {e}")))??;
@@ -636,12 +660,15 @@ impl Server {
         {
             let registry = self.registry.read();
             let mut dirty = self.dirty_rooms.lock();
-            for (room, generation) in acknowledged {
-                if registry.registered(&room)
-                    && room.persist_gen.load(Ordering::Acquire) == generation
-                {
-                    room.flushed_gen.store(generation, Ordering::Release);
-                    dirty.remove(&room.code);
+            for (room, generation, queue) in acknowledged {
+                if registry.registered(&room) {
+                    self.flushed_queues
+                        .lock()
+                        .insert(room.incarnation, Arc::downgrade(&queue));
+                    if room.persist_gen.load(Ordering::Acquire) == generation {
+                        room.flushed_gen.store(generation, Ordering::Release);
+                        dirty.remove(&room.code);
+                    }
                 }
             }
             dirty.retain(|code| registry.rooms.contains_key(code));

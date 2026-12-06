@@ -56,7 +56,7 @@ pub struct OutboundQueue {
     pub pongs: VecDeque<QueuedPong>,
     pub queued_bytes: usize,
     last_sync: Option<Instant>,
-    close: Option<(u16, &'static str)>,
+    pub(crate) close: Option<(u16, &'static str)>,
 }
 
 pub struct Client {
@@ -69,7 +69,8 @@ pub struct Client {
     pub notify: Notify,
     pub abort: Notify,
     closed: AtomicBool,
-    aborted: AtomicBool,
+    pub(crate) aborted: AtomicBool,
+    pub(crate) framed: AtomicBool,
     peer_closed: AtomicBool,
     compression: AtomicBool,
     features: AtomicU16,
@@ -98,6 +99,7 @@ impl Client {
             abort: Notify::new(),
             closed: AtomicBool::new(false),
             aborted: AtomicBool::new(false),
+            framed: AtomicBool::new(false),
             peer_closed: AtomicBool::new(false),
             compression: AtomicBool::new(true),
             features: AtomicU16::new(0),
@@ -134,12 +136,31 @@ impl Client {
         self.features.store(features.bits(), Ordering::Relaxed);
     }
     pub fn enqueue(&self, data: Bytes) -> bool {
+        let payload_len = data.len();
+        let data = if self.framed.load(Ordering::Relaxed) {
+            crate::websocket::frame(&data)
+        } else {
+            data
+        };
+        self.enqueue_data(data, payload_len)
+    }
+    fn enqueue_frame(&self, frame: Bytes) -> bool {
+        let header = crate::websocket::header_len(&frame);
+        let payload_len = frame.len() - header;
+        let data = if self.framed.load(Ordering::Relaxed) {
+            frame
+        } else {
+            frame.slice(header..)
+        };
+        self.enqueue_data(data, payload_len)
+    }
+    fn enqueue_data(&self, data: Bytes, payload_len: usize) -> bool {
         let mut queue = self.outbound.lock();
         if self.is_closed() {
             return false;
         }
         if queue.messages.len() >= SEND_QUEUE_CAPACITY
-            || queue.queued_bytes.saturating_add(data.len()) > MAX_SEND_QUEUE_BYTES
+            || queue.queued_bytes.saturating_add(payload_len) > MAX_SEND_QUEUE_BYTES
         {
             self.closed.store(true, Ordering::Release);
             self.aborted.store(true, Ordering::Release);
@@ -148,7 +169,7 @@ impl Client {
             self.notify.notify_one();
             return false;
         }
-        queue.queued_bytes += data.len();
+        queue.queued_bytes += payload_len;
         queue.messages.push_back(data);
         drop(queue);
         self.notify.notify_one();
@@ -206,6 +227,12 @@ impl Client {
     pub fn take_message(&self) -> Option<Bytes> {
         let mut queue = self.outbound.lock();
         let data = queue.messages.pop_front()?;
+        let data = if self.framed.load(Ordering::Relaxed) {
+            let header = crate::websocket::header_len(&data);
+            data.slice(header..)
+        } else {
+            data
+        };
         queue.queued_bytes -= data.len();
         Some(data)
     }
@@ -222,13 +249,13 @@ impl Client {
 }
 
 #[derive(Default)]
-struct RateWindow {
+pub(crate) struct RateWindow {
     start: Option<Instant>,
     count: usize,
-    notified: bool,
+    pub(crate) notified: bool,
 }
 impl RateWindow {
-    fn accept(&mut self, now: Instant) -> bool {
+    pub(crate) fn accept(&mut self, now: Instant) -> bool {
         if self
             .start
             .is_none_or(|start| now.duration_since(start) >= MESSAGE_RATE_WINDOW)
@@ -440,11 +467,16 @@ pub fn broadcast_with(clients: &[Arc<Client>], kind: &str, encode: impl Fn(&Clie
         {
             data.clone()
         } else {
-            let data = wire::encode_envelope(kind, encode(client), 0, compression);
+            let data = crate::websocket::frame(&wire::encode_envelope(
+                kind,
+                encode(client),
+                0,
+                compression,
+            ));
             variants.push((compression, client.tier, title, data.clone()));
             data
         };
-        client.enqueue(data);
+        client.enqueue_frame(data);
     }
 }
 pub fn broadcast<M: prost::Message>(clients: &[Arc<Client>], kind: &str, payload: &M) {

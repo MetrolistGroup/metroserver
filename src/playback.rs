@@ -51,7 +51,7 @@ pub(crate) fn policy_queue_snapshot(client: &Client, state: &RoomState) {
                 action: ACTION_SYNC_QUEUE.into(),
                 track_id: state
                     .current_track()
-                    .map_or_else(String::new, |t| t.id.clone()),
+                    .map_or_else(String::new, |t| t.id().to_owned()),
                 queue: (!state.queue().is_empty()).then(|| state.queue().clone()),
                 position: state.position,
                 server_time: state.last_update,
@@ -64,8 +64,8 @@ pub(crate) fn policy_queue_snapshot(client: &Client, state: &RoomState) {
 fn require_track(inner: &RoomInner, track_id: &mut String) -> AppResult {
     if let Some(track) = inner.state.current_track() {
         if track_id.is_empty() {
-            *track_id = track.id.clone();
-        } else if *track_id != track.id {
+            *track_id = track.id().to_owned();
+        } else if *track_id != track.id() {
             return Err(error(
                 "stale_track",
                 "Playback action targets a stale track",
@@ -132,7 +132,12 @@ fn mutate(
             let replacement = !p.queue.is_empty() || p.replace_queue;
             let queue = if replacement {
                 QueueRecord::new(sanitize_queue(p.queue.into_iter().map(Into::into)))
-            } else if let Some(index) = inner.state.queue().iter().position(|t| t.id == track.id) {
+            } else if let Some(index) = inner
+                .state
+                .queue()
+                .iter()
+                .position(|t| t.id() == track.id())
+            {
                 QueueRecord::new(inner.state.queue()[index + 1..].to_vec())
             } else {
                 inner.state.queue().clone()
@@ -148,7 +153,7 @@ fn mutate(
             inner.state.position = 0;
             inner.state.is_playing = false;
             inner.state.last_update = now;
-            p.track_id = track.id.clone();
+            p.track_id = track.id().to_owned();
             track_info = Some(track);
         }
         ACTION_SKIP_NEXT | ACTION_SKIP_PREV => return Ok(None),
@@ -164,8 +169,8 @@ fn mutate(
             if inner
                 .state
                 .current_track()
-                .is_some_and(|t| t.id == track.id)
-                || inner.state.queue().iter().any(|t| t.id == track.id)
+                .is_some_and(|t| t.id() == track.id())
+                || inner.state.queue().iter().any(|t| t.id() == track.id())
             {
                 return Err(error(
                     "duplicate_track",
@@ -201,7 +206,7 @@ fn mutate(
                 .state
                 .queue()
                 .iter()
-                .filter(|t| t.id != p.track_id)
+                .filter(|t| t.id() != p.track_id)
                 .cloned()
                 .collect();
             inner.state.set_queue(QueueRecord::new(queue));
@@ -221,10 +226,14 @@ fn mutate(
                 .take()
                 .and_then(|t| TrackRecord::new(t.into()))
                 .ok_or_else(|| error("invalid_track_info", "Track info is required"))?;
-            if inner.state.current_track().is_none_or(|t| t.id != track.id) {
+            if inner
+                .state
+                .current_track()
+                .is_none_or(|t| t.id() != track.id())
+            {
                 return Err(error("stale_track", "Track update targets a stale track"));
             }
-            p.track_id = track.id.clone();
+            p.track_id = track.id().to_owned();
             inner.state.set_current_track(Some(track.clone()));
             track_info = Some(track);
         }
@@ -328,7 +337,7 @@ impl Server {
             if inner
                 .state
                 .current_track()
-                .is_none_or(|t| t.id != p.track_id)
+                .is_none_or(|t| t.id() != p.track_id)
                 || (p.track_revision != 0 && p.track_revision != inner.track_revision)
             {
                 return Err(error(
@@ -394,14 +403,12 @@ impl Server {
         send_sync(client, &state, context.request_id);
         Ok(())
     }
-    pub(crate) async fn ping(
+    pub(crate) fn ping_report(
         &self,
         client: &Arc<Client>,
-        request: &DecodedRequest,
+        p: &wire::PingReport<'_>,
         received_at: i64,
-        context: &mut RequestContext,
-    ) -> AppResult {
-        let p: pb::PingPayload = decode(request, "Invalid ping payload")?;
+    ) -> (pb::PongPayload, Option<Arc<crate::server::Room>>) {
         let mut pong = pb::PongPayload {
             client_time: p.client_time,
             server_receive_time: received_at,
@@ -421,10 +428,10 @@ impl Server {
                     && inner
                         .state
                         .current_track()
-                        .is_some_and(|t| t.id == p.track_id)
+                        .is_some_and(|t| t.id() == p.track_id)
                 {
-                    let captured = if p.position_captured_at_server_time > 0 {
-                        p.position_captured_at_server_time
+                    let captured = if p.captured_at > 0 {
+                        p.captured_at
                     } else {
                         received_at
                     };
@@ -446,6 +453,27 @@ impl Server {
                 }
             }
         }
+        (pong, room)
+    }
+    pub(crate) async fn ping(
+        &self,
+        client: &Arc<Client>,
+        request: &DecodedRequest,
+        received_at: i64,
+        context: &mut RequestContext,
+    ) -> AppResult {
+        let p: pb::PingPayload = decode(request, "Invalid ping payload")?;
+        let report = wire::PingReport {
+            client_time: p.client_time,
+            sequence: p.sequence,
+            has_position: p.has_position,
+            track_id: &p.track_id,
+            position: p.position,
+            captured_at: p.position_captured_at_server_time,
+            has_state_hash: p.has_state_hash,
+            state_hash: p.state_hash,
+        };
+        let (pong, room) = self.ping_report(client, &report, received_at);
         let repair = pong.state_mismatch && client.allow_sync_response(Instant::now());
         context.replied = true;
         client.queue_pong(pong, context.request_id);

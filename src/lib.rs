@@ -12,3 +12,7 @@ pub mod lifecycle;
 pub mod playback;
 pub mod rooms;
 pub mod server;
+
+mod websocket;
+
+mod persistence;

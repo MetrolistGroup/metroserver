@@ -3,8 +3,10 @@ use crate::{
     migrate::{BboltMigrationBundle, parse_legacy_state, read_legacy_bytes},
     model::PersistentRoomRecord,
     validation::sanitize_string,
+    wire::pb,
 };
 use parking_lot::Mutex;
+use prost::Message;
 use redb::{
     Database, Durability, ReadableDatabase, ReadableTable, TableDefinition, backends::FileBackend,
 };
@@ -21,6 +23,7 @@ use tokio::sync::oneshot;
 
 const META: TableDefinition<&str, u64> = TableDefinition::new("meta");
 const ROOMS: TableDefinition<&str, &[u8]> = TableDefinition::new("rooms");
+const ROOM_QUEUES: TableDefinition<&str, &[u8]> = TableDefinition::new("room_queues");
 const USER_AGENTS: TableDefinition<&str, u64> = TableDefinition::new("user_agents");
 const LEGACY: TableDefinition<&str, &[u8]> = TableDefinition::new("legacy");
 const SCHEMA_VERSION: u64 = 1;
@@ -85,7 +88,12 @@ impl UserAgents {
 }
 
 type Reply<T> = mpsc::SyncSender<Result<T, StoreError>>;
-type RoomChanges = (Vec<(String, Vec<u8>)>, Vec<String>, i64);
+type RoomChanges = (
+    Vec<(String, Vec<u8>)>,
+    Vec<String>,
+    i64,
+    Vec<(String, Vec<u8>)>,
+);
 enum Command {
     Load(Reply<LoadedState>),
     FlushRooms(RoomChanges, Reply<()>),
@@ -186,7 +194,16 @@ impl Store {
         removed: Vec<String>,
         flushed_at_ms: i64,
     ) -> Result<(), StoreError> {
-        self.request(|tx| Command::FlushRooms((changed, removed, flushed_at_ms), tx))
+        self.request(|tx| Command::FlushRooms((changed, removed, flushed_at_ms, Vec::new()), tx))
+    }
+    pub(crate) fn flush_room_parts(
+        &self,
+        changed: Vec<(String, Vec<u8>)>,
+        removed: Vec<String>,
+        flushed_at_ms: i64,
+        queues: Vec<(String, Vec<u8>)>,
+    ) -> Result<(), StoreError> {
+        self.request(|tx| Command::FlushRooms((changed, removed, flushed_at_ms, queues), tx))
     }
     pub fn consume_legacy_state(&self) -> Result<(), StoreError> {
         self.request(Command::ConsumeLegacy)
@@ -355,11 +372,28 @@ fn initialize(db: &Database, shared: &Mutex<UserAgents>) -> Result<(), StoreErro
         meta.insert("ua_distinct_count", state.distinct)
             .map_err(error)?;
         tx.open_table(ROOMS).map_err(error)?;
+        tx.open_table(ROOM_QUEUES).map_err(error)?;
         tx.open_table(LEGACY).map_err(error)?;
     }
     tx.commit().map_err(error)?;
     *shared.lock() = state;
     Ok(())
+}
+
+fn decode_part(bytes: &[u8]) -> Result<Vec<u8>, StoreError> {
+    let envelope = pb::Envelope::decode(bytes).map_err(error)?;
+    if !envelope.compressed {
+        return Ok(envelope.payload.to_vec());
+    }
+    let mut decoded = Vec::new();
+    flate2::read::MultiGzDecoder::new(envelope.payload.as_ref())
+        .take(crate::config::MAX_STATE_FILE_SIZE as u64 + 1)
+        .read_to_end(&mut decoded)
+        .map_err(error)?;
+    if decoded.len() > crate::config::MAX_STATE_FILE_SIZE {
+        return Err(error("persisted room part is too large"));
+    }
+    Ok(decoded)
 }
 
 fn load(db: &Database, legacy_file: Option<&Path>) -> Result<LoadedState, StoreError> {
@@ -368,11 +402,25 @@ fn load(db: &Database, legacy_file: Option<&Path>) -> Result<LoadedState, StoreE
     let rooms = tx.open_table(ROOMS).map_err(error)?;
     for entry in rooms.iter().map_err(error)? {
         let (code, data) = entry.map_err(error)?;
-        serde_json::from_slice::<PersistentRoomRecord>(data.value())
-            .map_err(|e| error(format!("unmarshal room {}: {e}", code.value())))?;
-        loaded
-            .rooms
-            .insert(code.value().to_owned(), data.value().to_vec());
+        let bytes = if let Some(metadata) = data.value().strip_prefix(&[0xff, 1]) {
+            let mut record = crate::persistence::decode(metadata)?;
+            let queues = tx.open_table(ROOM_QUEUES).map_err(error)?;
+            let queue = queues
+                .get(code.value())
+                .map_err(error)?
+                .ok_or_else(|| error(format!("missing queue for room {}", code.value())))?;
+            let queue_bytes = bytes::Bytes::from(decode_part(queue.value())?);
+            let decoded = pb::SyncStatePayload::decode(queue_bytes).map_err(error)?;
+            if let Some(state) = &mut record.room.state {
+                state.queue = decoded.queue.into_iter().map(Into::into).collect();
+            }
+            serde_json::to_vec(&record).map_err(error)?
+        } else {
+            serde_json::from_slice::<PersistentRoomRecord>(data.value())
+                .map_err(|e| error(format!("unmarshal room {}: {e}", code.value())))?;
+            data.value().to_vec()
+        };
+        loaded.rooms.insert(code.value().to_owned(), bytes);
     }
     loaded.flushed_at_ms = tx
         .open_table(META)
@@ -431,15 +479,25 @@ fn commit(
             }
             let mut meta = tx.open_table(META).map_err(error)?;
             meta.insert("ua_distinct_count", distinct).map_err(error)?;
-            if let Some((changed, removed, stamp)) = rooms {
+            if let Some((changed, removed, stamp, queues)) = rooms {
                 let mut table = tx.open_table(ROOMS).map_err(error)?;
+                let mut queue_table = tx.open_table(ROOM_QUEUES).map_err(error)?;
+                for (code, bytes) in queues {
+                    queue_table
+                        .insert(code.as_str(), bytes.as_slice())
+                        .map_err(error)?;
+                }
                 for (code, bytes) in changed {
+                    if bytes.first() != Some(&0xff) {
+                        queue_table.remove(code.as_str()).map_err(error)?;
+                    }
                     table
                         .insert(code.as_str(), bytes.as_slice())
                         .map_err(error)?;
                 }
                 for code in removed {
                     table.remove(code.as_str()).map_err(error)?;
+                    queue_table.remove(code.as_str()).map_err(error)?;
                 }
                 meta.insert("flushed_at_ms", stamp as u64).map_err(error)?;
             }
@@ -552,6 +610,8 @@ fn run_worker(
                 let _ = reply.send(consume_legacy(&db, legacy.as_deref()));
             }
             Command::FlushUserAgents => {
+                // Share one durable commit among concurrent upgrades.
+                std::thread::sleep(std::time::Duration::from_millis(1));
                 let _ = commit(&db, shared, None);
             }
             Command::Flush(reply) => {
@@ -573,6 +633,60 @@ fn run_worker(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn split_queue_survives_metadata_changes_and_raw_replacement() {
+        let store = Store::open_in_memory();
+        let queue = pb::SyncStatePayload {
+            queue: vec![pb::TrackInfo {
+                id: "track".into(),
+                title: "title".into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        }
+        .encode_to_vec();
+        let queue = crate::wire::encode_envelope("", queue, 0, true).to_vec();
+        let metadata = |volume| {
+            crate::persistence::encode(PersistentRoomRecord {
+                room: crate::model::PersistentRoom {
+                    code: "A".into(),
+                    state: Some(crate::model::PersistentRoomState {
+                        volume,
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                },
+                ..Default::default()
+            })
+            .unwrap()
+        };
+        store
+            .flush_room_parts(
+                vec![("A".into(), metadata(0.5))],
+                vec![],
+                1,
+                vec![("A".into(), queue)],
+            )
+            .unwrap();
+        store
+            .flush_room_parts(vec![("A".into(), metadata(0.7))], vec![], 2, vec![])
+            .unwrap();
+        let loaded = store.load_state().unwrap();
+        let record: PersistentRoomRecord = serde_json::from_slice(&loaded.rooms["A"]).unwrap();
+        let state = record.room.state.unwrap();
+        assert_eq!(state.volume, 0.7);
+        assert_eq!(state.queue[0].id, "track");
+        let raw = br#"{"room":{"code":"A","state":{"volume":0.9}}}"#.to_vec();
+        store
+            .flush_rooms(vec![("A".into(), raw.clone())], vec![], 3)
+            .unwrap();
+        assert_eq!(store.load_state().unwrap().rooms["A"], raw);
+        store
+            .flush_room_parts(vec![("A".into(), metadata(1.0))], vec![], 4, vec![])
+            .unwrap();
+        assert!(store.load_state().is_err());
+    }
 
     #[test]
     fn failed_transaction_retains_ua_deltas_and_does_not_partially_flush_rooms() {
@@ -600,6 +714,7 @@ mod tests {
                 vec![("A".into(), br#"{"room":{"code":"A"}}"#.to_vec())],
                 vec![],
                 456,
+                vec![],
             )
         };
         assert!(commit(&db, &shared, Some(rooms())).is_err());

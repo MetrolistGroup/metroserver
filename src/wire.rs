@@ -119,6 +119,114 @@ pub fn decode_request(data: Bytes) -> Result<DecodedRequest, CodecError> {
     })
 }
 
+#[derive(Default, Debug)]
+pub(crate) struct PingReport<'a> {
+    pub client_time: i64,
+    pub sequence: u64,
+    pub has_position: bool,
+    pub track_id: &'a str,
+    pub position: i64,
+    pub captured_at: i64,
+    pub has_state_hash: bool,
+    pub state_hash: u32,
+}
+
+// Uncommon protobuf layouts use the general decoder, including unknown fields and groups.
+pub(crate) fn borrow_ping(data: &[u8]) -> Option<(PingReport<'_>, u64)> {
+    fn fields<'a>(
+        data: &'a [u8],
+        mut visit: impl FnMut(u64, u64, &'a [u8]) -> Option<()>,
+    ) -> Option<()> {
+        let mut cursor = 0;
+        let mut seen = 0u16;
+        while cursor < data.len() {
+            let tag = read_varint(data, &mut cursor).ok()?;
+            let field = tag >> 3;
+            if !(1..=8).contains(&field) || seen & (1 << field) != 0 {
+                return None;
+            }
+            seen |= 1 << field;
+            match tag & 7 {
+                0 => visit(tag, read_varint(data, &mut cursor).ok()?, &[])?,
+                2 => {
+                    let len = usize::try_from(read_varint(data, &mut cursor).ok()?).ok()?;
+                    let end = cursor.checked_add(len)?;
+                    visit(tag, 0, data.get(cursor..end)?)?;
+                    cursor = end;
+                }
+                _ => return None,
+            }
+        }
+        Some(())
+    }
+    let mut kind = &[][..];
+    let mut payload = &[][..];
+    let mut request_id = 0;
+    fields(data, |tag, value, bytes| {
+        match tag {
+            10 => kind = bytes,
+            18 => payload = bytes,
+            24 if value == 0 => {}
+            32 => request_id = value,
+            _ => return None,
+        }
+        Some(())
+    })?;
+    if kind != b"ping" {
+        return None;
+    }
+    let mut ping = PingReport::default();
+    fields(payload, |tag, value, bytes| {
+        match tag {
+            8 => ping.client_time = value as i64,
+            16 => ping.sequence = value,
+            24 => ping.has_position = value != 0,
+            34 => ping.track_id = std::str::from_utf8(bytes).ok()?,
+            40 => ping.position = value as i64,
+            48 => ping.captured_at = value as i64,
+            56 => ping.has_state_hash = value != 0,
+            64 => ping.state_hash = value as u32,
+            _ => return None,
+        }
+        Some(())
+    })?;
+    Some((ping, request_id))
+}
+
+pub(crate) fn pong_frame(pong: &pb::PongPayload, request_id: u64, out: &mut [u8; 128]) -> usize {
+    let payload_len = pong.encoded_len();
+    let mut cursor = 2;
+    out[cursor..cursor + 8].copy_from_slice(&[
+        10,
+        4,
+        b'p',
+        b'o',
+        b'n',
+        b'g',
+        18,
+        payload_len as u8,
+    ]);
+    cursor += 8;
+    pong.encode(&mut &mut out[cursor..cursor + payload_len])
+        .expect("pong fits stack buffer");
+    cursor += payload_len;
+    if request_id != 0 {
+        out[cursor] = 32;
+        cursor += 1;
+        let mut value = request_id;
+        while value >= 128 {
+            out[cursor] = value as u8 | 128;
+            cursor += 1;
+            value >>= 7;
+        }
+        out[cursor] = value as u8;
+        cursor += 1;
+    }
+    out[0] = 0x82;
+    out[1] = (cursor - 2) as u8;
+    cursor
+}
+
 #[derive(Default)]
 struct Scratch {
     payload: BytesMut,
@@ -546,6 +654,57 @@ mod tests {
                 .collect(),
             revision: s.revision,
             queue_title: s.queue_title.clone(),
+        }
+    }
+
+    #[test]
+    fn borrowed_ping_and_stack_pong_match_prost() {
+        let ping = pb::PingPayload {
+            client_time: -1,
+            sequence: u64::MAX,
+            has_position: true,
+            track_id: "track 雨".into(),
+            position: -42,
+            position_captured_at_server_time: i64::MAX,
+            has_state_hash: true,
+            state_hash: u32::MAX,
+        };
+        let bytes = pb::Envelope {
+            r#type: "ping".into(),
+            payload: ping.encode_to_vec().into(),
+            compressed: false,
+            request_id: u64::MAX,
+        }
+        .encode_to_vec();
+        let (borrowed, id) = borrow_ping(&bytes).unwrap();
+        assert_eq!(borrowed.track_id, ping.track_id);
+        assert_eq!(borrowed.position, ping.position);
+        assert_eq!(borrowed.client_time, ping.client_time);
+        assert_eq!(borrowed.state_hash, ping.state_hash);
+        let pong = pb::PongPayload {
+            client_time: -1,
+            server_receive_time: i64::MAX,
+            server_send_time: i64::MAX,
+            sequence: u64::MAX,
+            drift_valid: true,
+            drift_ms: i64::MIN,
+            state_mismatch: true,
+        };
+        let mut out = [0; 128];
+        let len = pong_frame(&pong, id, &mut out);
+        let envelope = pb::Envelope::decode(&out[2..len]).unwrap();
+        assert_eq!(envelope.r#type, "pong");
+        assert_eq!(envelope.request_id, id);
+        assert_eq!(pb::PongPayload::decode(envelope.payload).unwrap(), pong);
+        let mut duplicate = bytes.clone();
+        duplicate.extend_from_slice(&[32, 1]);
+        assert!(borrow_ping(&duplicate).is_none());
+        for cut in 1..bytes.len() {
+            if let Some((p, _)) = borrow_ping(&bytes[..cut]) {
+                let decoded = decode_request(Bytes::copy_from_slice(&bytes[..cut])).unwrap();
+                let expected: pb::PingPayload = decoded.decode_payload().unwrap();
+                assert_eq!(p.track_id, expected.track_id);
+            }
         }
     }
 

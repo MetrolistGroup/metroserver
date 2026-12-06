@@ -1,12 +1,10 @@
 use crate::{
-    client::run_connection,
     config::*,
     policy::UaTier,
     server::Server,
     wire::{self, pb},
 };
 use bytes::Bytes;
-use futures_util::SinkExt;
 use http::{HeaderMap, Method, Request, Response, StatusCode, header};
 use http_body_util::Full;
 use hyper::{body::Incoming, service::service_fn};
@@ -30,14 +28,7 @@ use tokio::{
     net::{TcpListener, TcpStream},
     time::{Instant, Sleep},
 };
-use tokio_tungstenite::{
-    WebSocketStream,
-    tungstenite::{
-        Message,
-        handshake::derive_accept_key,
-        protocol::{CloseFrame, Role, WebSocketConfig, frame::coding::CloseCode},
-    },
-};
+use tokio_tungstenite::tungstenite::handshake::derive_accept_key;
 
 type Body = Full<Bytes>;
 fn response(
@@ -230,14 +221,6 @@ fn release_source(sources: &mut std::collections::HashMap<String, usize>, source
         }
     }
 }
-fn websocket_config() -> WebSocketConfig {
-    WebSocketConfig::default()
-        .read_buffer_size(4096)
-        .write_buffer_size(4096)
-        .max_write_buffer_size(64 * 1024)
-        .max_message_size(Some(MAX_READ_MESSAGE_SIZE))
-        .max_frame_size(Some(MAX_READ_MESSAGE_SIZE))
-}
 impl Server {
     async fn route(
         self: Arc<Self>,
@@ -317,12 +300,10 @@ impl Server {
                     let Ok(upgraded) = upgrade.await else {
                         return;
                     };
-                    let mut socket = WebSocketStream::from_raw_socket(
-                        TextAsBinary::new(TokioIo::new(upgraded)),
-                        Role::Server,
-                        Some(websocket_config()),
-                    )
-                    .await;
+                    let Ok(parts) = upgraded.downcast::<TokioIo<HttpIo>>() else {
+                        return;
+                    };
+                    let mut stream = parts.io.into_inner().stream;
                     let client = server.new_client(source, &ua);
                     if let Err(failure) = server.store.record_user_agent_async(&ua).await {
                         tracing::warn!(%failure, "Failed to record User-Agent");
@@ -333,16 +314,16 @@ impl Server {
                             message: BLOCKED_CLIENT_MESSAGE.into(),
                         });
                         let message = wire::encode_envelope(MSG_TYPE_ERROR, payload, 0, false);
-                        let _ = tokio::time::timeout(WRITE_TIMEOUT, async {
-                            socket.send(Message::Binary(message)).await?;
-                            socket
-                                .send(Message::Close(Some(CloseFrame {
-                                    code: CloseCode::Policy,
-                                    reason: BLOCK_CLOSE_REASON.into(),
-                                })))
-                                .await
-                        })
+                        let _ = crate::websocket::write_bytes(
+                            &stream,
+                            &crate::websocket::frame(&message),
+                        )
                         .await;
+                        let reason = BLOCK_CLOSE_REASON.as_bytes();
+                        let mut close = vec![0x88, (reason.len() + 2) as u8, 3, 240];
+                        close.extend_from_slice(reason);
+                        let _ = crate::websocket::write_bytes(&stream, &close).await;
+                        let _ = tokio::io::AsyncWriteExt::shutdown(&mut stream).await;
                         return;
                     }
                     {
@@ -356,7 +337,7 @@ impl Server {
                             .clients
                             .insert(client.connection_id, client.clone());
                     }
-                    run_connection(server, client, socket).await;
+                    crate::websocket::run(server, client, stream, parts.read_buf).await;
                 });
                 upgraded.store(true, Ordering::Release);
                 Response::builder()
@@ -498,90 +479,6 @@ impl AsyncWrite for HttpIo {
     }
 }
 
-// Go dispatches arbitrary text-frame bytes as protobuf without UTF-8 validation.
-// Rewrite only the opcode; Tungstenite still validates framing, masking and limits.
-struct TextAsBinary<S> {
-    inner: S,
-    header: [u8; 14],
-    used: usize,
-    required: usize,
-    remaining: u64,
-}
-impl<S> TextAsBinary<S> {
-    fn new(inner: S) -> Self {
-        Self {
-            inner,
-            header: [0; 14],
-            used: 0,
-            required: 2,
-            remaining: 0,
-        }
-    }
-    fn rewrite(&mut self, data: &mut [u8]) {
-        let mut offset = 0;
-        while offset < data.len() {
-            if self.remaining > 0 {
-                let size = self.remaining.min((data.len() - offset) as u64) as usize;
-                self.remaining -= size as u64;
-                offset += size;
-                continue;
-            }
-            if self.used == 0 && data[offset] & 15 == 1 {
-                data[offset] = data[offset] & 0xf0 | 2;
-            }
-            self.header[self.used] = data[offset];
-            self.used += 1;
-            offset += 1;
-            if self.used == 2 {
-                let extended = match self.header[1] & 127 {
-                    126 => 2,
-                    127 => 8,
-                    _ => 0,
-                };
-                self.required = 2 + extended + if self.header[1] & 128 != 0 { 4 } else { 0 };
-            }
-            if self.used == self.required {
-                self.remaining = match self.header[1] & 127 {
-                    126 => u16::from_be_bytes(self.header[2..4].try_into().unwrap()) as u64,
-                    127 => u64::from_be_bytes(self.header[2..10].try_into().unwrap()),
-                    length => u64::from(length),
-                };
-                self.used = 0;
-                self.required = 2;
-            }
-        }
-    }
-}
-impl<S: AsyncRead + Unpin> AsyncRead for TextAsBinary<S> {
-    fn poll_read(
-        mut self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        buf: &mut ReadBuf<'_>,
-    ) -> Poll<io::Result<()>> {
-        let before = buf.filled().len();
-        let result = Pin::new(&mut self.inner).poll_read(cx, buf);
-        if matches!(result, Poll::Ready(Ok(()))) {
-            self.rewrite(&mut buf.filled_mut()[before..]);
-        }
-        result
-    }
-}
-impl<S: AsyncWrite + Unpin> AsyncWrite for TextAsBinary<S> {
-    fn poll_write(
-        mut self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        bytes: &[u8],
-    ) -> Poll<io::Result<usize>> {
-        Pin::new(&mut self.inner).poll_write(cx, bytes)
-    }
-    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.inner).poll_flush(cx)
-    }
-    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.inner).poll_shutdown(cx)
-    }
-}
-
 struct HeaderTiming {
     first: bool,
     waiting: bool,
@@ -621,29 +518,5 @@ impl hyper::rt::Timer for HeaderTimer {
             timing: self.0.clone(),
             sleep: Box::pin(tokio::time::sleep_until(deadline)),
         })
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn text_opcode_adapter_preserves_payload_and_mask_at_every_chunk_boundary() {
-        let mut frame = vec![0x81, 0xfe, 1, 44, 1, 2, 3, 4];
-        frame.extend(std::iter::repeat_n(0x81, 300));
-        frame.extend([0x89, 0x80, 5, 6, 7, 8]);
-        frame.extend([0x81, 0x81, 9, 10, 11, 12, 0xff]);
-        let mut expected = frame.clone();
-        expected[0] = 0x82;
-        expected[314] = 0x82;
-        for chunk in [1, 2, 3, 5, 7, 64, 4096] {
-            let mut adapter = TextAsBinary::new(());
-            let mut actual = frame.clone();
-            for bytes in actual.chunks_mut(chunk) {
-                adapter.rewrite(bytes);
-            }
-            assert_eq!(actual, expected);
-        }
     }
 }

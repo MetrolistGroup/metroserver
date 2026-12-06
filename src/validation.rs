@@ -168,7 +168,7 @@ pub fn compute_state_hash(current_track_id: Option<&str>, queue: &[Arc<TrackReco
     }
     hasher.update(b"\n");
     for track in queue {
-        hasher.update(track.id.as_bytes());
+        hasher.update(track.id().as_bytes());
         hasher.update(b"\n");
     }
     hasher.finalize()
