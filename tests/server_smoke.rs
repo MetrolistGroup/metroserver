@@ -974,7 +974,8 @@ async fn restore_prunes_tokenless_members_trims_queue_and_keeps_malformed_data()
         .flush_rooms(vec![("broken".into(), b"{".to_vec())], vec![], wall_ms())
         .unwrap();
     assert!(server.load_state().await.is_err());
-    assert_eq!(server.store.load_state().unwrap().rooms["broken"], b"{");
+    let second_err = server.load_state().await.unwrap_err();
+    assert!(second_err.0.contains("broken"));
 }
 
 #[tokio::test]
