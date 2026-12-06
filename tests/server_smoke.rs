@@ -1314,7 +1314,12 @@ fn legacy_file_restore_child() {
         .build()
         .unwrap()
         .block_on(async {
-            let server = server();
+            let store = Arc::new(Store::open(std::path::Path::new("metroserver.db")).unwrap());
+            let server = Server::new(
+                Config::from_lookup(|_| None).unwrap(),
+                store,
+                UaPolicy::default(),
+            );
             server.load_state().await.unwrap();
             assert!(!std::path::Path::new(STATE_FILE).exists());
             assert!(
@@ -1333,6 +1338,7 @@ fn legacy_file_restore_child() {
                     .host_id,
                 "host"
             );
+            server.store.close().unwrap();
         });
 }
 #[test]
@@ -1366,9 +1372,11 @@ fn legacy_json_file_migrates_before_cleanup() {
         }],
         ..Default::default()
     };
+    let mut json_value = serde_json::to_value(&state).unwrap();
+    json_value["rooms"][0]["state"]["position"] = serde_json::Value::Null;
     std::fs::write(
         directory.join(STATE_FILE),
-        serde_json::to_vec(&state).unwrap(),
+        serde_json::to_vec(&json_value).unwrap(),
     )
     .unwrap();
     let output = std::process::Command::new(std::env::current_exe().unwrap())

@@ -109,14 +109,70 @@ fn unmask(data: &mut [u8], mask: [u8; 4]) {
     }
 }
 
-pub(crate) async fn write_bytes(stream: &TcpStream, mut data: &[u8]) -> io::Result<()> {
-    let deadline = TokioInstant::now() + WRITE_TIMEOUT;
+async fn wait_abort(client: &Client) {
+    let notified = client.abort.notified();
+    tokio::pin!(notified);
+    notified.as_mut().enable();
+    if client.aborted.load(Ordering::Acquire) {
+        return;
+    }
+    notified.await;
+}
+
+async fn wait_writable(
+    stream: &TcpStream,
+    deadline: TokioInstant,
+    client: Option<&Client>,
+) -> io::Result<()> {
+    match client {
+        Some(client) => {
+            if client.aborted.load(Ordering::Acquire) {
+                return Err(io::Error::new(
+                    io::ErrorKind::ConnectionAborted,
+                    "connection aborted",
+                ));
+            }
+            tokio::select! { biased;
+                _ = wait_abort(client) => Err(io::Error::new(
+                    io::ErrorKind::ConnectionAborted,
+                    "connection aborted",
+                )),
+                res = tokio::time::timeout_at(deadline, stream.writable()) => Ok(res??),
+            }
+        }
+        None => Ok(tokio::time::timeout_at(deadline, stream.writable()).await??),
+    }
+}
+
+pub(crate) async fn write_bytes(stream: &TcpStream, data: &[u8]) -> io::Result<()> {
+    write_bytes_inner(stream, data, None).await
+}
+
+async fn write_client_bytes(stream: &TcpStream, data: &[u8], client: &Client) -> io::Result<()> {
+    write_bytes_inner(stream, data, Some(client)).await
+}
+
+async fn write_bytes_inner(
+    stream: &TcpStream,
+    mut data: &[u8],
+    client: Option<&Client>,
+) -> io::Result<()> {
+    let mut deadline = None;
     while !data.is_empty() {
+        if let Some(client) = client
+            && client.aborted.load(Ordering::Acquire)
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::ConnectionAborted,
+                "connection aborted",
+            ));
+        }
         match stream.try_write(data) {
             Ok(0) => return Err(io::ErrorKind::WriteZero.into()),
             Ok(n) => data = &data[n..],
             Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
-                tokio::time::timeout_at(deadline, stream.writable()).await??;
+                let d = *deadline.get_or_insert_with(|| TokioInstant::now() + WRITE_TIMEOUT);
+                wait_writable(stream, d, client).await?;
             }
             Err(e) => return Err(e),
         }
@@ -124,14 +180,20 @@ pub(crate) async fn write_bytes(stream: &TcpStream, mut data: &[u8]) -> io::Resu
     Ok(())
 }
 
-async fn write_batch(stream: &TcpStream, frames: &[Bytes]) -> io::Result<()> {
+async fn write_batch(stream: &TcpStream, frames: &[Bytes], client: &Client) -> io::Result<()> {
     if frames.len() == 1 {
-        return write_bytes(stream, &frames[0]).await;
+        return write_client_bytes(stream, &frames[0], client).await;
     }
-    let deadline = TokioInstant::now() + WRITE_TIMEOUT;
+    let mut deadline = None;
     let mut index = 0;
     let mut offset = 0;
     while index < frames.len() {
+        if client.aborted.load(Ordering::Acquire) {
+            return Err(io::Error::new(
+                io::ErrorKind::ConnectionAborted,
+                "connection aborted",
+            ));
+        }
         let mut slices = [IoSlice::new(&[]); 32];
         for (i, frame) in frames[index..].iter().enumerate() {
             slices[i] = IoSlice::new(if i == 0 { &frame[offset..] } else { frame });
@@ -147,7 +209,8 @@ async fn write_batch(stream: &TcpStream, frames: &[Bytes]) -> io::Result<()> {
                 offset += n;
             }
             Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
-                tokio::time::timeout_at(deadline, stream.writable()).await??;
+                let d = *deadline.get_or_insert_with(|| TokioInstant::now() + WRITE_TIMEOUT);
+                wait_writable(stream, d, Some(client)).await?;
             }
             Err(e) => return Err(e),
         }
@@ -155,12 +218,17 @@ async fn write_batch(stream: &TcpStream, frames: &[Bytes]) -> io::Result<()> {
     Ok(())
 }
 
-async fn control(stream: &TcpStream, opcode: u8, payload: &[u8]) -> io::Result<()> {
+async fn control(
+    stream: &TcpStream,
+    opcode: u8,
+    payload: &[u8],
+    client: &Client,
+) -> io::Result<()> {
     let mut bytes = [0u8; 127];
     bytes[0] = 128 | opcode;
     bytes[1] = payload.len() as u8;
     bytes[2..payload.len() + 2].copy_from_slice(payload);
-    write_bytes(stream, &bytes[..payload.len() + 2]).await
+    write_client_bytes(stream, &bytes[..payload.len() + 2], client).await
 }
 
 async fn dispatch(
@@ -176,7 +244,7 @@ async fn dispatch(
             pong.server_send_time = server.now_ms();
             let mut bytes = [0; 128];
             let len = wire::pong_frame(&pong, request_id, &mut bytes);
-            return write_bytes(stream, &bytes[..len]).await;
+            return write_client_bytes(stream, &bytes[..len], client).await;
         }
     }
     server
@@ -215,16 +283,16 @@ pub(crate) async fn run(
                 pong.payload.server_send_time = server.now_ms();
                 let mut bytes = [0; 128];
                 let len = wire::pong_frame(&pong.payload, pong.request_id, &mut bytes);
-                write_bytes(&stream, &bytes[..len]).await?;
+                write_client_bytes(&stream, &bytes[..len], &client).await?;
             }
             if TokioInstant::now() >= next_ping {
                 next_ping = TokioInstant::now() + PING_INTERVAL;
                 client
                     .last_ping_sent
                     .store(server.now_ms(), Ordering::Relaxed);
-                control(&stream, 9, &[]).await?;
+                control(&stream, 9, &[], &client).await?;
             }
-            let count = {
+            let (count, has_more_outbound) = {
                 let mut queue = client.outbound.lock();
                 let count = queue.messages.len().min(32);
                 for _ in 0..count {
@@ -232,14 +300,21 @@ pub(crate) async fn run(
                     queue.queued_bytes -= frame.len() - header_len(&frame);
                     frames.push(frame);
                 }
-                count
+                (count, !queue.messages.is_empty() || !queue.pongs.is_empty())
             };
             if count > 0 {
-                write_batch(&stream, &frames[..count]).await?;
+                write_batch(&stream, &frames[..count], &client).await?;
                 frames.clear();
-                continue;
+                // Service immediately readable input between batches so steady outbound traffic cannot starve pings or commands.
+                input.reserve(1);
+                match stream.try_read_buf(&mut input) {
+                    Ok(0) => break,
+                    Ok(_) => {}
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
+                    Err(e) => return Err(e),
+                }
             }
-            if client.is_closed() {
+            if client.is_closed() && !has_more_outbound {
                 let close = client.outbound.lock().close;
                 if let Some((code, reason)) = close
                     && code != 0
@@ -250,14 +325,14 @@ pub(crate) async fn run(
                     let mut payload = [0; 125];
                     payload[..2].copy_from_slice(&code.to_be_bytes());
                     payload[2..reason.len() + 2].copy_from_slice(reason.as_bytes());
-                    control(&stream, 8, &payload[..reason.len() + 2]).await?;
+                    control(&stream, 8, &payload[..reason.len() + 2], &client).await?;
                 }
                 break;
             }
             let header = match parse_header(&input, fragmented, fragments.len()) {
                 Ok(header) => header,
                 Err(code) => {
-                    control(&stream, 8, &code.to_be_bytes()).await?;
+                    control(&stream, 8, &code.to_be_bytes(), &client).await?;
                     break;
                 }
             };
@@ -310,10 +385,11 @@ pub(crate) async fn run(
                             (matches!(code, 1000..=1003 | 1007..=1014 | 3000..=4999))
                                 && std::str::from_utf8(&payload[2..]).is_ok()
                         };
-                        control(&stream, 8, if valid { payload } else { &[3, 234] }).await?;
+                        control(&stream, 8, if valid { payload } else { &[3, 234] }, &client)
+                            .await?;
                         break;
                     }
-                    9 => control(&stream, 10, payload).await?,
+                    9 => control(&stream, 10, payload, &client).await?,
                     10 => {
                         let sent = client.last_ping_sent.load(Ordering::Relaxed);
                         if sent > 0 {
@@ -335,12 +411,15 @@ pub(crate) async fn run(
             if now >= deadline {
                 break;
             }
+            if has_more_outbound || client.is_closed() {
+                continue;
+            }
             if timer.deadline() <= now {
                 timer.as_mut().reset(deadline.min(next_ping));
             }
             input.reserve(1);
             tokio::select! { biased;
-                _ = client.abort.notified() => break,
+                _ = wait_abort(&client) => break,
                 _ = client.notify.notified() => {},
                 read = stream.read_buf(&mut input) => { if read? == 0 { break; } },
                 _ = &mut timer => {},
@@ -350,8 +429,12 @@ pub(crate) async fn run(
     }
     .await;
     let _ = result;
+    let was_aborted = client.aborted.load(Ordering::Acquire);
     client.hard_close();
-    let _ = timeout(WRITE_TIMEOUT, stream.shutdown()).await;
+    if !was_aborted {
+        let _ = timeout(WRITE_TIMEOUT, stream.shutdown()).await;
+    }
+    drop(stream);
     server.remove_client(&client).await;
 }
 
@@ -476,5 +559,135 @@ mod tests {
                 .is_some()
         );
         assert_eq!(parse_header(&[0x09, 0x80], false, 0).unwrap_err(), 1002);
+    }
+
+    #[tokio::test]
+    async fn hard_close_interrupts_blocked_write_and_removes_client() {
+        let server = Server::new(
+            crate::config::Config::from_lookup(|_| None).unwrap(),
+            Arc::new(crate::store::Store::open_in_memory()),
+            crate::policy::UaPolicy::default(),
+        );
+        let client = server.new_client("local".into(), "okhttp");
+        server
+            .registry
+            .write()
+            .clients
+            .insert(client.connection_id, client.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let _stalled_peer = TcpStream::connect(listener.local_addr().unwrap())
+            .await
+            .unwrap();
+        let (stream, _) = listener.accept().await.unwrap();
+        // Queue enough large frames to fill the loopback socket send buffer.
+        let big = frame(&vec![0x5a; 64 * 1024]);
+        for _ in 0..96 {
+            let mut queue = client.outbound.lock();
+            queue.queued_bytes += big.len() - header_len(&big);
+            queue.messages.push_back(big.clone());
+        }
+        client.notify.notify_one();
+        let task = tokio::spawn(run(server.clone(), client.clone(), stream, Bytes::new()));
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        client.hard_close();
+        timeout(std::time::Duration::from_secs(1), task)
+            .await
+            .expect("hard_close must interrupt blocked write promptly")
+            .unwrap();
+        assert!(
+            !server
+                .registry
+                .read()
+                .clients
+                .contains_key(&client.connection_id)
+        );
+    }
+
+    #[tokio::test]
+    async fn outbound_flood_does_not_starve_incoming_ping() {
+        use prost::Message;
+        let server = Server::new(
+            crate::config::Config::from_lookup(|_| None).unwrap(),
+            Arc::new(crate::store::Store::open_in_memory()),
+            crate::policy::UaPolicy::default(),
+        );
+        let client = server.new_client("local".into(), "okhttp");
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut peer = TcpStream::connect(listener.local_addr().unwrap())
+            .await
+            .unwrap();
+        let (stream, _) = listener.accept().await.unwrap();
+        let task = tokio::spawn(run(server, client.clone(), stream, Bytes::new()));
+
+        let flood_frame = frame(&wire::encode_envelope("ack", Bytes::new(), 0, false));
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let feeder_stop = stop.clone();
+        let feeder_client = client.clone();
+        let feeder = tokio::spawn(async move {
+            while !feeder_stop.load(Ordering::Relaxed) {
+                {
+                    let mut queue = feeder_client.outbound.lock();
+                    while queue.messages.len() < 48 {
+                        queue.queued_bytes += flood_frame.len() - header_len(&flood_frame);
+                        queue.messages.push_back(flood_frame.clone());
+                    }
+                }
+                feeder_client.notify.notify_one();
+                tokio::task::yield_now().await;
+            }
+        });
+
+        let ping = wire::encode_envelope(
+            "ping",
+            pb::PingPayload {
+                client_time: 1234,
+                sequence: 99,
+                ..Default::default()
+            }
+            .encode_to_vec(),
+            77,
+            false,
+        );
+        let mut wire_ping = vec![0x82, ping.len() as u8 | 128, 1, 2, 3, 4];
+        let mut masked = ping.to_vec();
+        unmask(&mut masked, [1, 2, 3, 4]);
+        wire_ping.extend(masked);
+        peer.write_all(&wire_ping).await.unwrap();
+
+        let got_pong = timeout(std::time::Duration::from_secs(2), async {
+            loop {
+                let mut h = [0u8; 2];
+                peer.read_exact(&mut h).await.unwrap();
+                let len = match h[1] & 127 {
+                    126 => {
+                        let mut b = [0u8; 2];
+                        peer.read_exact(&mut b).await.unwrap();
+                        u16::from_be_bytes(b) as usize
+                    }
+                    127 => {
+                        let mut b = [0u8; 8];
+                        peer.read_exact(&mut b).await.unwrap();
+                        u64::from_be_bytes(b) as usize
+                    }
+                    n => n as usize,
+                };
+                let mut body = vec![0u8; len];
+                peer.read_exact(&mut body).await.unwrap();
+                if let Ok(req) = wire::decode_request(Bytes::from(body))
+                    && req.msg_type == MSG_TYPE_PONG
+                    && req.request_id == 77
+                {
+                    return true;
+                }
+            }
+        })
+        .await
+        .expect("incoming ping must be serviced under continuous outbound flood");
+        assert!(got_pong);
+
+        stop.store(true, Ordering::Relaxed);
+        feeder.await.unwrap();
+        client.hard_close();
+        task.await.unwrap();
     }
 }

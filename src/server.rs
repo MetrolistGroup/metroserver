@@ -720,11 +720,7 @@ impl Server {
         }
         let legacy = legacy_bytes
             .as_ref()
-            .map(|bytes| {
-                decode_persisted::<Option<PersistentState>>(bytes)
-                    .map(Option::unwrap_or_default)
-                    .map_err(|e| StoreError(format!("invalid legacy state: {e}")))
-            })
+            .map(|bytes| crate::migrate::parse_legacy_state(bytes))
             .transpose()?;
         let using_legacy = records.is_empty() && legacy.is_some();
         let mut stopped_at = if loaded.flushed_at_ms == 0 {
@@ -920,9 +916,15 @@ impl Server {
                 .await
                 .map_err(|e| StoreError(e.to_string()))??;
             if file_exists {
-                std::fs::remove_file(file_path).map_err(|e| {
-                    StoreError(format!("failed to remove migrated legacy state: {e}"))
-                })?;
+                match std::fs::remove_file(file_path) {
+                    Ok(()) => {}
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(e) => {
+                        return Err(StoreError(format!(
+                            "failed to remove migrated legacy state: {e}"
+                        )));
+                    }
+                }
             }
         }
         Ok(())
