@@ -3,6 +3,7 @@ package server
 import (
 	"strings"
 	"testing"
+	"time"
 	"unicode/utf8"
 
 	pb "github.com/MetrolistGroup/metroserver/proto"
@@ -667,5 +668,108 @@ func TestDisconnectedGuestBecomesHostAfterHostLeaves(t *testing.T) {
 	}
 	if !response.IsHost || room.Host != reconnecting || room.State.HostID != reconnecting.clientID() {
 		t.Fatalf("reconnected guest was not promoted: response=%#v state=%#v", &response, room.State)
+	}
+}
+
+func TestIneligibleGuestReconnectClosesHostlessRoom(t *testing.T) {
+	server, room, host, guest := roomTestFixture()
+	t.Cleanup(server.Close)
+	markTier(guest, uaAdvert)
+	guest.setSessionToken("guest-token")
+	server.handleClientDisconnect(guest)
+	server.leaveRoom(host)
+	returning := markTier(newClient("returning", nil), uaAdvert)
+
+	server.handleReconnect(returning, encodeTestPayload(t, MsgTypeReconnect, &ReconnectPayload{SessionToken: "guest-token"}))
+
+	if server.rooms[room.Code] != nil || returning.currentRoom() != nil {
+		t.Fatal("last ineligible member kept a room without a possible host")
+	}
+	if types := drainTypes(t, returning); !hasType(types, MsgTypeKicked) {
+		t.Fatalf("returning guest received %v, want the room closure notice", types)
+	}
+}
+
+func TestCloseRoomDoesNotAffectReplacementRoom(t *testing.T) {
+	server, old, _, _ := roomTestFixture()
+	t.Cleanup(server.Close)
+	replacement := lifecycleTestRoom(nil, newClient("replacement", nil))
+	server.rooms[old.Code] = replacement
+	session := &Session{UserID: "away", RoomCode: replacement.Code, DisconnectAt: time.Now()}
+	server.sessions["replacement-token"] = session
+
+	old.syncMu.Lock()
+	server.closeRoom(old, noHostLeftReason)
+	old.syncMu.Unlock()
+
+	if server.rooms[old.Code] != replacement || server.sessions["replacement-token"] != session {
+		t.Fatal("stale room closure changed the replacement room")
+	}
+	if len(old.Clients) != 2 {
+		t.Fatal("stale room closure changed an unregistered room")
+	}
+}
+
+func TestHostWorkWaitsForHostChangeDelivery(t *testing.T) {
+	for _, suggest := range []bool{false, true} {
+		name := "join request"
+		if suggest {
+			name = "suggestion"
+		}
+		t.Run(name, func(t *testing.T) {
+			server, room, _, guest := roomTestFixture()
+			t.Cleanup(server.Close)
+			deputy := newClient("deputy", nil)
+			deputy.setUsername("Deputy")
+			deputy.setRoom(room)
+			room.Clients["deputy"] = deputy
+			room.State.Users = append(room.State.Users, UserInfo{UserID: "deputy", Username: "Deputy", IsConnected: true})
+			handler := server.handleJoinRoom
+			caller := newClient("applicant", nil)
+			payload := encodeTestPayload(t, MsgTypeJoinRoom, &JoinRoomPayload{RoomCode: room.Code, Username: "Applicant"})
+			want := MsgTypeJoinRequest
+			if suggest {
+				handler = server.handleSuggestTrack
+				caller = guest
+				payload = encodeTestPayload(t, MsgTypeSuggestTrack, &SuggestTrackPayload{TrackInfo: &TrackInfo{ID: "track", Title: "Song"}})
+				want = MsgTypeSuggestionReceived
+			}
+
+			room.syncMu.Lock()
+			started := make(chan struct{})
+			finished := make(chan struct{})
+			go func() {
+				close(started)
+				handler(caller, payload)
+				close(finished)
+			}()
+			<-started
+			early := false
+			select {
+			case <-finished:
+				early = true
+			case <-time.After(50 * time.Millisecond):
+			}
+			room.mu.Lock()
+			change := assignHostLocked(room, deputy)
+			clients := roomClientsLocked(room)
+			room.mu.Unlock()
+			server.deliverHostChange(clients, change)
+			room.syncMu.Unlock()
+			select {
+			case <-finished:
+			case <-time.After(time.Second):
+				t.Fatal("host work did not finish after the host change")
+			}
+			if early {
+				t.Fatal("host work overtook the unfinished host change")
+			}
+			if got := receiveTestMessage(t, deputy, nil); got != MsgTypeHostChanged {
+				t.Fatalf("new host first received %q, want host_changed", got)
+			}
+			if got := receiveTestMessage(t, deputy, nil); got != want {
+				t.Fatalf("new host next received %q, want %q", got, want)
+			}
+		})
 	}
 }

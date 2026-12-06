@@ -62,8 +62,8 @@ func (s *Server) expireSession(room *Room, session *Session, pastRetention bool)
 	defer room.syncMu.Unlock()
 	room.mu.Lock()
 
-	if _, ok := room.DisconnectedUsers[session.UserID]; !ok {
-		// The user reconnected or left after we took the token.
+	if disconnected := room.DisconnectedUsers[session.UserID]; disconnected == nil || !disconnected.DisconnectAt.Equal(session.DisconnectAt) {
+		// A reconnect may already have replaced this disconnected session.
 		room.mu.Unlock()
 		return
 	}
@@ -219,6 +219,14 @@ func (s *Server) handleClientDisconnect(c *Client) {
 		return
 	}
 
+	// syncMu keeps this presence change ordered with snapshots and broadcasts.
+	room.syncMu.Lock()
+	defer room.syncMu.Unlock()
+	s.disconnectClientLocked(c, room)
+}
+
+// disconnectClientLocked publishes a reconnect session while room.syncMu is held.
+func (s *Server) disconnectClientLocked(c *Client, room *Room) {
 	clientID := c.clientID()
 	username := c.userName()
 	sessionToken := c.session()
@@ -227,9 +235,6 @@ func (s *Server) handleClientDisconnect(c *Client) {
 		c.setSessionToken(sessionToken)
 	}
 
-	// syncMu keeps this presence change ordered with snapshots and broadcasts.
-	room.syncMu.Lock()
-	defer room.syncMu.Unlock()
 	s.mu.Lock()
 	room.mu.Lock()
 	if room.Clients[clientID] != c {
@@ -296,8 +301,8 @@ func (s *Server) handleClientDisconnect(c *Client) {
 
 // replaceLiveSession detaches another connection that still holds token, so a
 // client that switched networks can resume before the old socket times out.
-// It reports whether a connection was replaced.
-func (s *Server) replaceLiveSession(c *Client, token string) bool {
+// It returns an authorization error before changing the existing connection.
+func (s *Server) replaceLiveSession(c *Client, token string) string {
 	var old *Client
 	s.mu.RLock()
 	for client := range s.clients {
@@ -308,15 +313,31 @@ func (s *Server) replaceLiveSession(c *Client, token string) bool {
 	}
 	s.mu.RUnlock()
 	if old == nil {
-		return false
+		return ""
 	}
-	s.handleClientDisconnect(old)
+	room := old.currentRoom()
+	if room == nil {
+		return ""
+	}
+	room.syncMu.Lock()
+	defer room.syncMu.Unlock()
+	room.mu.RLock()
+	if old.currentRoom() != room || old.session() != token || room.Clients[old.clientID()] != old {
+		room.mu.RUnlock()
+		return ""
+	}
+	reclaimsHost := room.State.HostID == old.clientID() || room.OwnerID == old.clientID()
+	room.mu.RUnlock()
+	if reclaimsHost && !canHostClient(c) {
+		return "host_not_allowed"
+	}
 	old.closeSend()
 	if old.Conn != nil {
 		_ = old.Conn.Close()
 	}
+	s.disconnectClientLocked(old, room)
 	s.logger.Info("Replaced live connection on reconnect", zap.String("user_id", old.clientID()))
-	return true
+	return ""
 }
 
 // handleReconnect handles a client trying to reconnect to their room
@@ -353,8 +374,6 @@ func (s *Server) handleReconnect(c *Client, payload []byte) {
 			// Expired sessions stay indexed so cleanup can remove the user and
 			// elect a new host; deleting the token here would orphan them.
 			return nil, "session_expired"
-		case session.IsHost && !canHostClient(c):
-			return nil, "host_not_allowed"
 		}
 		session.claimed = true
 		return session, ""
@@ -363,8 +382,9 @@ func (s *Server) handleReconnect(c *Client, payload []byte) {
 	if failure == "session_not_found" {
 		// The old connection may have published its session after the first
 		// claim, so claim again whether or not a live connection was replaced.
-		s.replaceLiveSession(c, p.SessionToken)
-		session, failure = claim()
+		if failure = s.replaceLiveSession(c, p.SessionToken); failure == "" {
+			session, failure = claim()
+		}
 	}
 	switch failure {
 	case "session_not_found":
@@ -390,7 +410,7 @@ func (s *Server) handleReconnect(c *Client, payload []byte) {
 	room, roomExists := s.rooms[session.RoomCode]
 	s.mu.RUnlock()
 
-	if !roomExists {
+	if !roomExists || room == nil {
 		s.mu.Lock()
 		delete(s.sessions, p.SessionToken)
 		s.mu.Unlock()
@@ -403,10 +423,17 @@ func (s *Server) handleReconnect(c *Client, payload []byte) {
 	s.mu.Lock()
 	room.mu.Lock()
 	disconnectedSession, disconnected := room.DisconnectedUsers[session.UserID]
-	if s.sessions[p.SessionToken] != session || !disconnected || disconnectedSession == nil || room.Clients[session.UserID] != nil {
+	if s.rooms[session.RoomCode] != room || s.sessions[p.SessionToken] != session || !disconnected || disconnectedSession == nil || !disconnectedSession.DisconnectAt.Equal(session.DisconnectAt) || room.Clients[session.UserID] != nil {
 		room.mu.Unlock()
 		s.mu.Unlock()
 		c.sendError(s.logger, "session_not_found", "Session is no longer reconnectable")
+		return
+	}
+	reclaim := room.State.HostID == session.UserID || room.OwnerID == session.UserID
+	if reclaim && !canHostClient(c) {
+		room.mu.Unlock()
+		s.mu.Unlock()
+		c.sendError(s.logger, "host_not_allowed", "This client is not allowed to host rooms")
 		return
 	}
 	if !c.trySetRoom(room) {
@@ -438,7 +465,6 @@ func (s *Server) handleReconnect(c *Client, payload []byte) {
 	// The seat is still theirs, failover gave it to a deputy they now take back,
 	// or the room has no host at all.
 	var change *hostChange
-	reclaim := room.State.HostID == session.UserID || room.OwnerID == session.UserID
 	if canHostClient(c) && (reclaim || (room.Host == nil && room.State.HostID == "")) {
 		change = assignHostLocked(room, c)
 		if room.OwnerID == session.UserID {
@@ -448,6 +474,7 @@ func (s *Server) handleReconnect(c *Client, payload []byte) {
 
 	liveState := cloneLiveRoomState(room.State, serverNowMs())
 	isHost := room.Host == c
+	dead := hostlessDeadLocked(room)
 	notices := room.PendingNotices[session.UserID]
 	delete(room.PendingNotices, session.UserID)
 	others := make([]*Client, 0, len(room.Clients))
@@ -492,6 +519,9 @@ func (s *Server) handleReconnect(c *Client, payload []byte) {
 			sendMessageToClients(s.logger, others, MsgTypeHostChanged, *change.announce)
 		}
 		s.replayHostWork(c, change.joins, change.suggestions)
+	}
+	if dead {
+		s.closeRoom(room, noHostLeftReason)
 	}
 
 	s.logger.Info("User reconnected",

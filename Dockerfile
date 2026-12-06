@@ -1,5 +1,5 @@
 # Multi-stage build for minimal image size
-FROM golang:1.25.6-alpine AS builder
+FROM golang:1.26.11-alpine AS builder
 
 # Install build dependencies
 RUN apk add --no-cache git protobuf-dev bash
@@ -27,7 +27,7 @@ RUN bash scripts/generate_proto.sh
 RUN CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -o metroserver -ldflags="-w -s" ./cmd/metroserver
 
 # Final stage - minimal runtime image
-FROM alpine:3.20
+FROM alpine:3.24
 
 # Install runtime dependencies (curl for health checks)
 RUN apk add --no-cache ca-certificates

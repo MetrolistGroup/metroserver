@@ -256,6 +256,44 @@ func TestLoadStateIgnoresNilDisconnectedSessions(t *testing.T) {
 	}
 }
 
+func TestLoadStateDropsMembersWithoutReconnectTokens(t *testing.T) {
+	server := testServer()
+	t.Cleanup(server.Close)
+	var err error
+	server.database, err = openDatabase(filepath.Join(t.TempDir(), DefaultDatabaseFile))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = server.database.Close() })
+	room := &Room{
+		Code: "ROOM1234", OwnerID: "expired",
+		State: &RoomState{RoomCode: "ROOM1234", HostID: "expired", Users: []UserInfo{{UserID: "expired", IsHost: true}}},
+		DisconnectedUsers: map[string]*Session{
+			"expired": {UserID: "expired", RoomCode: "ROOM1234", IsHost: true, DisconnectAt: time.Now()},
+		},
+	}
+	server.rooms[room.Code] = room
+	if err := server.SaveState(); err != nil {
+		t.Fatal(err)
+	}
+	restored := testServer()
+	t.Cleanup(restored.Close)
+	restored.database = server.database
+	if err := restored.LoadState(); err != nil {
+		t.Fatal(err)
+	}
+	room = restored.rooms[room.Code]
+	if len(room.DisconnectedUsers) != 0 || len(room.State.Users) != 0 || room.State.HostID != "" || room.OwnerID != "" {
+		t.Fatalf("tokenless member survived restore: %#v", room)
+	}
+	now := time.Now().Add(MinRoomRetentionAfterRestart)
+	restored.cleanupEmptyRoomsOnce(now)
+	restored.cleanupEmptyRoomsOnce(now.Add(EmptyRoomCleanupTimeout + time.Second))
+	if restored.rooms[room.Code] != nil {
+		t.Fatal("restored empty room could not expire")
+	}
+}
+
 func TestMalformedDatabaseStateIsNotConsumed(t *testing.T) {
 	server := testServer()
 	var err error

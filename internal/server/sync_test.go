@@ -448,9 +448,49 @@ func TestRoomCreateRateLimitPerSource(t *testing.T) {
 		t.Fatal("rate limit leaked across sources or windows")
 	}
 	request := httptest.NewRequest(http.MethodGet, "/ws", nil)
+	request.RemoteAddr = "127.0.0.1:1234"
 	request.Header.Set("CF-Connecting-IP", "9.9.9.9")
-	if got := requestSource(request); got != "9.9.9.9" {
+	if got := server.requestSource(request); got != "9.9.9.9" {
 		t.Fatalf("source = %q", got)
+	}
+}
+
+func TestRequestSourceTrustsOnlyConfiguredProxies(t *testing.T) {
+	server := testServer()
+	t.Cleanup(server.Close)
+	for _, test := range []struct{ peer, forwarded, want string }{
+		{"198.51.100.1:1234", "203.0.113.1", "198.51.100.1"},
+		{"127.0.0.1:1234", "203.0.113.1", "203.0.113.1"},
+		{"[::1]:1234", "2001:0db8:0:0::1", "2001:db8::1"},
+		{"127.0.0.1:1234", "::ffff:203.0.113.1", "203.0.113.1"},
+		{"127.0.0.1:1234", "not-an-address", "127.0.0.1"},
+		{"127.0.0.1:1234", "fe80::1%eth0", "127.0.0.1"},
+		{"127.0.0.1:1234", "203.0.113.1, 203.0.113.2", "127.0.0.1"},
+	} {
+		request := httptest.NewRequest(http.MethodGet, "/ws", nil)
+		request.RemoteAddr = test.peer
+		request.Header.Set("CF-Connecting-IP", test.forwarded)
+		if got := server.requestSource(request); got != test.want {
+			t.Errorf("source for %q via %q = %q, want %q", test.forwarded, test.peer, got, test.want)
+		}
+	}
+	var err error
+	server.trustedProxies, err = parseTrustedProxies(" 192.0.2.0/24, 2001:db8::/32 ")
+	if err != nil {
+		t.Fatal(err)
+	}
+	request := httptest.NewRequest(http.MethodGet, "/ws", nil)
+	request.RemoteAddr = "192.0.2.1:1234"
+	request.Header.Set("CF-Connecting-IP", "203.0.113.1")
+	if got := server.requestSource(request); got != "203.0.113.1" {
+		t.Fatalf("configured proxy source = %q", got)
+	}
+	server.trustedProxies, err = parseTrustedProxies("")
+	if err != nil || server.requestSource(request) != "192.0.2.1" {
+		t.Fatal("empty trusted proxy configuration must use the peer address")
+	}
+	if _, err := parseTrustedProxies("not-a-CIDR"); err == nil {
+		t.Fatal("invalid proxy configuration was accepted")
 	}
 }
 

@@ -289,6 +289,16 @@ func TestFromProtoMessageRejectsExcessiveQueueCardinality(t *testing.T) {
 	}
 }
 
+func TestFromProtoMessageBoundsClientFeatures(t *testing.T) {
+	for _, count := range []int{MaxClientFeatures, MaxClientFeatures + 1} {
+		payload := marshalCodecProto(t, &pb.ClientCapabilities{SupportsProtobuf: true, Features: make([]string, count)})
+		_, err := fromProtoMessage(MsgTypeClientCapabilities, payload)
+		if (err == nil) != (count == MaxClientFeatures) {
+			t.Fatalf("%d client features: %v", count, err)
+		}
+	}
+}
+
 func TestCodecConversionHelpers(t *testing.T) {
 	track := &TrackInfo{ID: "id", Title: "title", Artist: "artist", Album: "album", Duration: 99, Thumbnail: "thumb", SuggestedBy: "user"}
 	wantTrack := &pb.TrackInfo{Id: "id", Title: "title", Artist: "artist", Album: "album", Duration: 99, Thumbnail: "thumb", SuggestedBy: "user"}

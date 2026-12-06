@@ -19,6 +19,35 @@ func TestWebSocketHeartbeatHasPongBudget(t *testing.T) {
 	}
 }
 
+func TestWebSocketOriginPolicy(t *testing.T) {
+	server := testServer()
+	t.Cleanup(server.Close)
+	httpServer := httptest.NewServer(http.HandlerFunc(server.handleWebSocket))
+	t.Cleanup(httpServer.Close)
+	for _, origin := range []string{"", httpServer.URL, "https://unrelated.example"} {
+		header := http.Header{}
+		if origin != "" {
+			header.Set("Origin", origin)
+		}
+		conn, response, err := websocket.DefaultDialer.Dial("ws"+strings.TrimPrefix(httpServer.URL, "http"), header)
+		if origin == "https://unrelated.example" {
+			if err == nil {
+				_ = conn.Close()
+				t.Fatal("cross-origin connection was accepted")
+			}
+			if response == nil || response.StatusCode != http.StatusForbidden {
+				t.Fatalf("cross-origin response = %v, error = %v", response, err)
+			}
+			_ = response.Body.Close()
+		} else {
+			if err != nil {
+				t.Fatalf("origin %q: %v", origin, err)
+			}
+			_ = conn.Close()
+		}
+	}
+}
+
 func TestWebSocketPumpsRoundTripAndRemoveClient(t *testing.T) {
 	server := testServer()
 	httpServer := httptest.NewServer(http.HandlerFunc(server.handleWebSocket))

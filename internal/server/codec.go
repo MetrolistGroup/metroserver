@@ -447,7 +447,7 @@ func fromProtoMessage(msgType string, data []byte) (interface{}, error) {
 		}
 		return &RejectJoinPayload{UserID: pbb.UserId, Reason: pbb.Reason}, nil
 	case MsgTypePlaybackAction:
-		if err := validatePlaybackActionCardinality(data); err != nil {
+		if err := validateRepeatedBytesCount(data, 6, MaxQueueInputSize, "queue"); err != nil {
 			return nil, err
 		}
 		var pbMsg pb.PlaybackActionPayload
@@ -538,6 +538,9 @@ func fromProtoMessage(msgType string, data []byte) (interface{}, error) {
 		}
 		return &ReconnectPayload{SessionToken: pb.SessionToken}, nil
 	case MsgTypeClientCapabilities:
+		if err := validateRepeatedBytesCount(data, 4, MaxClientFeatures, "client features"); err != nil {
+			return nil, err
+		}
 		var pb pb.ClientCapabilities
 		if err := proto.Unmarshal(data, &pb); err != nil {
 			return nil, err
@@ -556,9 +559,9 @@ func fromProtoMessage(msgType string, data []byte) (interface{}, error) {
 	}
 }
 
-func validatePlaybackActionCardinality(data []byte) error {
-	const queueFieldNumber = 6
-	queueEntries := 0
+// Count repeated entries before protobuf allocates their decoded representation.
+func validateRepeatedBytesCount(data []byte, fieldNumber protowire.Number, maximum int, name string) error {
+	entries := 0
 	for len(data) > 0 {
 		number, wireType, tagLength := protowire.ConsumeTag(data)
 		if tagLength < 0 {
@@ -569,10 +572,10 @@ func validatePlaybackActionCardinality(data []byte) error {
 		if fieldLength < 0 {
 			return protowire.ParseError(fieldLength)
 		}
-		if number == queueFieldNumber && wireType == protowire.BytesType {
-			queueEntries++
-			if queueEntries > MaxQueueInputSize {
-				return fmt.Errorf("queue has more than %d entries", MaxQueueInputSize)
+		if number == fieldNumber && wireType == protowire.BytesType {
+			entries++
+			if entries > maximum {
+				return fmt.Errorf("%s has more than %d entries", name, maximum)
 			}
 		}
 		data = data[fieldLength:]

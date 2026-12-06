@@ -122,9 +122,12 @@ func hostlessDeadLocked(room *Room) bool {
 func (s *Server) closeRoom(room *Room, reason string) {
 	s.mu.Lock()
 	room.mu.Lock()
-	if current := s.rooms[room.Code]; current == room {
-		delete(s.rooms, room.Code)
+	if s.rooms[room.Code] != room {
+		room.mu.Unlock()
+		s.mu.Unlock()
+		return
 	}
+	delete(s.rooms, room.Code)
 	for token, session := range s.sessions {
 		if session != nil && session.RoomCode == room.Code {
 			delete(s.sessions, token)
@@ -164,6 +167,9 @@ func (s *Server) failoverHostsOnce(now time.Time) {
 	s.mu.RUnlock()
 
 	for _, room := range rooms {
+		if room == nil {
+			continue
+		}
 		room.mu.RLock()
 		due := room.HostDisconnectedAt != nil && room.State.HostID != "" && now.Sub(*room.HostDisconnectedAt) >= HostFailoverTimeout
 		room.mu.RUnlock()
