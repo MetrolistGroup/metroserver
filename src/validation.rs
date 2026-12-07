@@ -36,9 +36,11 @@ pub fn sanitize_string(input: impl AsRef<[u8]>, max_bytes: usize) -> String {
 /// whitespace that a second sanitize pass would trim, so the check must not rely on idempotence.
 pub fn valid_user_agent_key(ua: &str) -> bool {
     let sanitized = sanitize_string(ua, MAX_USER_AGENT_LENGTH);
+    // Truncation stops at most 3 bytes short of the limit to keep a UTF-8 boundary.
+    let truncated = ua.len() + 3 >= MAX_USER_AGENT_LENGTH;
     ua.len() <= MAX_USER_AGENT_LENGTH
         && !sanitized.is_empty()
-        && sanitized == ua.trim_end_matches(is_go_whitespace)
+        && (sanitized == ua || truncated && sanitized == ua.trim_end_matches(is_go_whitespace))
 }
 
 pub fn valid_track_id(id: impl AsRef<[u8]>) -> bool {
@@ -303,6 +305,7 @@ mod tests {
             "",
             " ",
             " lead",
+            "abc ",
             "ctl\u{1}",
             &"a".repeat(MAX_USER_AGENT_LENGTH + 1),
         ] {
