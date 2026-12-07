@@ -1,6 +1,8 @@
-/main
-proto/listentogether.pb.go
+/target/
 /metroserver
+*.db
+*.db-*
+*.db.*
 server_state.json
-metroserver.db*
 coverage.out
+.zvec-grep/

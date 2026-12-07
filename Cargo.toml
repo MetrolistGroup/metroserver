@@ -1,0 +1,47 @@
+[package]
+name = "metroserver"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100"
+
+[lib]
+name = "metroserver"
+path = "src/lib.rs"
+
+[[bin]]
+name = "metroserver"
+path = "src/main.rs"
+
+[dependencies]
+tokio = { version = "1.54.1", features = ["net", "rt-multi-thread", "macros", "sync", "time", "signal", "io-util"] }
+hyper = { version = "1.13.0", features = ["server", "http1"] }
+hyper-util = { version = "0.1.21", features = ["tokio"] }
+http-body-util = "0.1.5"
+http = "1.6.0"
+tokio-tungstenite = { version = "0.30.0", default-features = false, features = ["handshake"] }
+futures-util = { version = "0.3.34", default-features = false, features = ["std", "sink"] }
+prost = "0.14.6"
+bytes = "1.12.2"
+flate2 = { version = "1.1.11", default-features = false, features = ["zlib-rs", "runtime_detection"] }
+redb = "5.0.1"
+parking_lot = "0.13.0"
+crc32fast = "1.5.6"
+serde = { version = "1.0.229", features = ["derive", "rc"] }
+serde_json = "1.0.154"
+time = { version = "0.3.55", features = ["parsing", "formatting", "serde"] }
+getrandom = "0.4.3"
+sha2 = "0.11.3"
+subtle = "2.6.1"
+tracing = "0.1.44"
+tracing-subscriber = { version = "0.3.23", features = ["env-filter", "json"] }
+ipnet = "2.12.3"
+
+[build-dependencies]
+prost-build = "0.14.6"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+panic = "abort"
+strip = true

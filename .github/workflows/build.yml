@@ -25,32 +25,27 @@ jobs:
               with:
                   submodules: recursive
 
-            - name: Set up Go
-              uses: actions/setup-go@v5
+            - name: Set up Rust
+              uses: dtolnay/rust-toolchain@1.100.0
               with:
-                  go-version: "1.26.11"
-                  cache: true
+                  components: rustfmt, clippy
+
+            - name: Cache Rust dependencies
+              uses: Swatinem/rust-cache@v2
 
             - name: Install protoc
               run: |
                   sudo apt-get update
                   sudo apt-get install -y protobuf-compiler
 
-            - name: Install protoc-gen-go
-              run: |
-                  go install google.golang.org/protobuf/cmd/protoc-gen-go@v1.36.11
-                  echo "$(go env GOPATH)/bin" >> "$GITHUB_PATH"
+            - name: Check formatting
+              run: cargo fmt --all -- --check
 
-            - name: Generate protobuf files
-              run: bash scripts/generate_proto.sh
+            - name: Run Clippy
+              run: cargo clippy --all-targets --locked -- -D warnings
 
             - name: Run tests
-              run: go test -race ./internal/server
-
-            - name: Check reachable vulnerabilities
-              run: |
-                  go install golang.org/x/vuln/cmd/govulncheck@v1.10.0
-                  govulncheck ./...
+              run: cargo test --locked
 
     build:
         needs: test
@@ -89,7 +84,7 @@ jobs:
                       type=semver,pattern={{major}}.{{minor}}
                       type=raw,value=latest,enable={{is_default_branch}}
 
-            - name: Build Docker image and regenerate protos
+            - name: Build Docker image
               uses: docker/build-push-action@v5
               with:
                   context: .
@@ -110,35 +105,24 @@ jobs:
               with:
                   submodules: recursive
 
-            - name: Set up Go
-              uses: actions/setup-go@v5
+            - name: Set up Rust
+              uses: dtolnay/rust-toolchain@1.100.0
               with:
-                  go-version: "1.26.11"
+                  components: rustfmt, clippy
+
+            - name: Cache Rust dependencies
+              uses: Swatinem/rust-cache@v2
 
             - name: Install protoc
               run: |
                   sudo apt-get update
                   sudo apt-get install -y protobuf-compiler
 
-            - name: Install protoc-gen-go
-              run: |
-                  go install google.golang.org/protobuf/cmd/protoc-gen-go@v1.36.11
-                  echo "$(go env GOPATH)/bin" >> "$GITHUB_PATH"
-
-            - name: Generate protobuf files
-              run: bash scripts/generate_proto.sh
-
-            - name: Download dependencies
-              run: go mod download
-
             - name: Build
-              run: go build -v -o metroserver ./cmd/metroserver
+              run: cargo build --release --locked
 
-            - name: Run basic tests
-              run: |
-                  # Test that the server binary exists and is executable
-                  test -x ./metroserver
-                  echo "✓ Binary built successfully"
+            - name: Check server executable
+              run: test -x target/release/metroserver
 
             - name: Set up Docker Buildx
               uses: docker/setup-buildx-action@v3

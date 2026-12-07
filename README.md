@@ -1,35 +1,32 @@
 # Metroserver
 
-A high performance Go WebSocket server for Metrolist's "Listen Together" feature.  
-Utilizes protobuf and gzip compression for fast and efficient communication between clients.
+A Rust WebSocket server for Metrolist's "Listen Together" feature. Clients exchange
+protobuf messages with gzip compression.
 
-# Quickstart
+## Quickstart
 
-## Locally
-You need to install go, protobuf, and protoc-gen-go
+Install Rust through `rustup` and the protobuf compiler, `protoc`. The repository
+pins Rust 1.100.0 in `rust-toolchain.toml`. On Debian or Ubuntu, install `protoc`
+with `sudo apt-get install protobuf-compiler`.
+
+Cargo generates protobuf bindings from the `metroproto` submodule during the build.
 
 ```bash
-git clone https://github.com/MetrolistGroup/metroserver
+git clone --recurse-submodules https://github.com/MetrolistGroup/metroserver
 cd metroserver
 
-# Generate protobuf files (required first time)
-./scripts/generate_proto.sh
-
-# Download dependencies
-go mod download
-
 # Build the server
-go build -o metroserver ./cmd/metroserver
+cargo build --release --locked
 
 # Run on default port 8080
-./metroserver
+./target/release/metroserver
 
 # Run on custom port
-PORT=9000 ./metroserver
+PORT=9000 ./target/release/metroserver
 
 # Run with a User-Agent policy and the protected User-Agent report
 cp ua_policy.example.json ua_policy.json
-UA_POLICY_FILE=./ua_policy.json UA_ADMIN_TOKEN='replace-me' ./metroserver
+UA_POLICY_FILE=./ua_policy.json UA_ADMIN_TOKEN='replace-me' ./target/release/metroserver
 
 # Read persistent connection counts
 curl -H 'Authorization: Bearer replace-me' http://localhost:8080/uas
@@ -56,13 +53,29 @@ You Up into the queue. Only normal-service clients can host. The `allow` list is
 accepted for older policy files and has no effect. Send `SIGHUP` to reload the
 policy for new connections. See `ua_policy.example.json`.
 
-`DATABASE_FILE` sets the shared bbolt database path and defaults to
-`metroserver.db` (`/app/data/metroserver.db` in the Docker image). Rooms and
-reconnect tokens are written to it every two seconds, so a crash loses at most
-that much; it also stores connection counts for up to 10,000 distinct, sanitized
-User-Agent values. `UA_ADMIN_TOKEN` enables
-`/uas`; send it as a bearer token to read the counts. Without the token, `/uas`
-is not exposed. The database is created with `0600` permissions.
+`DATABASE_FILE` sets the redb database path and defaults to `metroserver.db`.
+The Docker image sets it to `/app/data/metroserver.db`. The database has `0600`
+permissions. The server saves rooms and reconnect tokens every two seconds.
+A crash can lose changes since the last successful save. The database also
+stores connection counts for up to 10,000 distinct, sanitized User-Agent values.
+
+The Rust server refuses to open or overwrite an existing Go bbolt database and
+returns an error that asks you to export and migrate it to redb. Keep a backup
+of the old database before migration.
+
+At startup, the server can migrate a legacy `server_state.json` in its working
+directory. It removes the file after it validates and saves the restored state
+to redb, so the snapshot is consumed once.
+
+Offline bbolt migration uses a version-1 JSON bundle. Stop the old server before
+exporting its database. The Rust library function
+`metroserver::migrate::import_bbolt_bundle` imports the bundle into an empty redb
+database. The `BboltMigrationBundle` type defines the bundle fields, including
+room JSON, connection counts and optional legacy state. The server binary has
+no command-line importer.
+
+`UA_ADMIN_TOKEN` enables `/uas`. Send it as a bearer token to read the connection
+counts. Without the token, `/uas` is not exposed.
 
 ## Protocol features
 
@@ -76,7 +89,7 @@ original behaviour.
 | `origin_tag` | `sync_playback.origin_user_id` names the user whose action caused it. |
 | `drift_report` | Positions reported in `ping` come back as `pong.drift_ms`. |
 | `desync_canary` | A `ping.state_hash` mismatch sets `pong.state_mismatch` and triggers a `sync_state`. |
-| `server_restarting` | `server_restarting` arrives before a graceful shutdown (close code 1012). |
+| `server_restarting` | `server_restarting` arrives before a graceful shutdown with close code 1012. |
 | `suggestion_ack` | Guests receive `suggestion_submitted` with their suggestion ID. |
 | `replace_queue` | `change_track` with `replace_queue` replaces the queue even when empty. |
 | `host_sequence` | Play/pause/seek with an older `host_sequence` are rejected as `stale_action`. |
@@ -87,28 +100,35 @@ A host that stays disconnected for 30 seconds is replaced by the connected
 listener with the lowest round trip; the original host takes the room back if
 they reconnect within the 15-minute grace period.
 
-## Project Structure
+## Project structure
 
-- `cmd/metroserver` contains the executable entrypoint.
-- `internal/server` contains server behavior and tests.
-- `metroproto` contains the protobuf schema submodule.
-- `proto` contains generated Go protobuf code.
-- `scripts` contains development and generation scripts.
+- `src/main.rs` starts the server and handles shutdown and policy reloads.
+- `src/` contains the protocol, room, playback, policy and persistence code.
+- `tests/` contains integration, protocol parity and persistence tests.
+- `build.rs` generates Rust protobuf bindings with `prost-build` and `protoc`.
+- `metroproto/` is the protobuf schema submodule.
+- `Cargo.toml` and `Cargo.lock` define and lock Rust dependencies.
+- `rust-toolchain.toml` pins the Rust compiler, rustfmt and Clippy.
 
 ## Docker
 
+The Docker build compiles a release binary with musl and runs it as the
+`metrolist` user, UID and GID 1000. Mount `/app/data` to keep the database across
+container replacements.
+
 ```bash
 # Clone the repository
-git clone https://github.com/MetrolistGroup/metroserver
+git clone --recurse-submodules https://github.com/MetrolistGroup/metroserver
 cd metroserver
 
 # Build locally
-docker build -t MetrolistGroup:latest .
+docker build -t metroserver:latest .
 
 # Run on port 8080
 docker run -d \
   -p 8080:8080 \
   -e PORT=8080 \
+  -v metroserver-data:/app/data \
   --name metroserver \
   metroserver:latest
 
@@ -127,11 +147,14 @@ docker run -d \
 
 ## Docker Compose
 
+Set `UA_ADMIN_TOKEN` in your shell or Compose `.env` file before starting the
+service if you want to enable `/uas`.
+
 ```yaml
 ---
 services:
   metroserver:
-    image: ghcr.io/MetrolistGroup/metroserver:latest
+    image: ghcr.io/metrolistgroup/metroserver:latest
     ports:
       - "8080:8080"
     environment:
