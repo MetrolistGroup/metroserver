@@ -1,8 +1,8 @@
 use crate::{
-    config::{MAX_STATE_FILE_SIZE, MAX_TRACKED_USER_AGENTS, MAX_USER_AGENT_LENGTH},
+    config::{MAX_STATE_FILE_SIZE, MAX_TRACKED_USER_AGENTS},
     model::{PersistentRoomRecord, PersistentState},
     store::{LoadedState, Store, StoreError},
-    validation::sanitize_string,
+    validation::valid_user_agent_key,
 };
 use serde::{
     Deserialize, Serialize,
@@ -274,7 +274,7 @@ pub fn import_bbolt_bundle(store: &Store, bundle_bytes: &[u8]) -> Result<(), Sto
         ));
     }
     for ua in bundle.user_agents.keys() {
-        if ua.is_empty() || sanitize_string(ua, MAX_USER_AGENT_LENGTH) != *ua {
+        if !valid_user_agent_key(ua) {
             return Err(StoreError("invalid migration User-Agent key".into()));
         }
     }

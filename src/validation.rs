@@ -32,6 +32,15 @@ pub fn sanitize_string(input: impl AsRef<[u8]>, max_bytes: usize) -> String {
     cleaned[..end].to_owned()
 }
 
+/// A stored User-Agent key as `sanitize_string` writes it. Truncation can leave trailing
+/// whitespace that a second sanitize pass would trim, so the check must not rely on idempotence.
+pub fn valid_user_agent_key(ua: &str) -> bool {
+    let sanitized = sanitize_string(ua, MAX_USER_AGENT_LENGTH);
+    ua.len() <= MAX_USER_AGENT_LENGTH
+        && !sanitized.is_empty()
+        && sanitized == ua.trim_end_matches(is_go_whitespace)
+}
+
 pub fn valid_track_id(id: impl AsRef<[u8]>) -> bool {
     let bytes = id.as_ref();
     !bytes.is_empty()
@@ -277,6 +286,27 @@ mod tests {
         assert_eq!(sanitize_string(b"\xe2\x82", 50), "��");
         for budget in 0..15 {
             assert!(sanitize_string("😀éx😀éx", budget).len() <= budget);
+        }
+    }
+
+    #[test]
+    fn user_agent_keys_written_by_sanitizer_stay_valid() {
+        let truncated = sanitize_string(
+            format!("{} tail", "a".repeat(MAX_USER_AGENT_LENGTH - 1)),
+            MAX_USER_AGENT_LENGTH,
+        );
+        assert!(truncated.ends_with(' '));
+        for key in [truncated.as_str(), "Metrolist/1.0", "a\u{7f}b"] {
+            assert!(valid_user_agent_key(key), "{key:?}");
+        }
+        for key in [
+            "",
+            " ",
+            " lead",
+            "ctl\u{1}",
+            &"a".repeat(MAX_USER_AGENT_LENGTH + 1),
+        ] {
+            assert!(!valid_user_agent_key(key), "{key:?}");
         }
     }
 

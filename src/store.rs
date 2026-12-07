@@ -2,7 +2,7 @@ use crate::{
     config::{MAX_TRACKED_USER_AGENTS, MAX_USER_AGENT_LENGTH, STATE_FILE},
     migrate::{BboltMigrationBundle, parse_legacy_state, read_legacy_bytes},
     model::PersistentRoomRecord,
-    validation::sanitize_string,
+    validation::{sanitize_string, valid_user_agent_key},
     wire::pb,
 };
 use parking_lot::Mutex;
@@ -352,7 +352,7 @@ fn initialize(db: &Database, shared: &Mutex<UserAgents>) -> Result<(), StoreErro
             let ua = ua.value();
             if state.counts.len() >= MAX_TRACKED_USER_AGENTS
                 || ua.is_empty()
-                || sanitize_string(ua, MAX_USER_AGENT_LENGTH) != ua
+                || !valid_user_agent_key(ua)
             {
                 return Err(error("invalid User-Agent keys in database"));
             }
