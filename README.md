@@ -1,12 +1,15 @@
 # Metroserver
 
 A Rust WebSocket server for Metrolist's "Listen Together" feature. Clients exchange
-protobuf messages with gzip compression.
+protobuf messages with gzip compression. The client lives in the
+[Metrolist](https://github.com/MetrolistGroup/Metrolist) repository, and
+[docs/metrolist-integration.md](docs/metrolist-integration.md) describes how the
+two work together.
 
 ## Quickstart
 
 Install Rust through `rustup` and the protobuf compiler, `protoc`. The repository
-pins Rust 1.100.0 in `rust-toolchain.toml`. On Debian or Ubuntu, install `protoc`
+pins Rust 1.100.1 in `rust-toolchain.toml`. On Debian or Ubuntu, install `protoc`
 with `sudo apt-get install protobuf-compiler`.
 
 Cargo generates protobuf bindings from the `metroproto` submodule during the build.
@@ -34,7 +37,8 @@ curl -H 'Authorization: Bearer replace-me' http://localhost:8080/uas
 
 ## Configuration
 
-`PORT` sets the HTTP/WebSocket port. It defaults to `8080`.
+`PORT` sets the HTTP/WebSocket port. It defaults to `8080`. The server exits at
+startup if the value is not a valid port.
 
 `TRUSTED_PROXY_CIDRS` is a comma-separated list of proxy address ranges allowed
 to supply `CF-Connecting-IP` for connection and room-creation limits. It defaults
@@ -50,29 +54,25 @@ must match the server host.
 service unless a rule names it: `block` refuses the connection, `advert` replaces
 the queue title with an ad, and `rickroll` does that and slips Never Gonna Give
 You Up into the queue. Only normal-service clients can host. The `allow` list is
-accepted for older policy files and has no effect. Send `SIGHUP` to reload the
+accepted for older policy files and has no effect. A rule matches when the
+User-Agent contains it, in any letter case. When several rules match, `block` wins
+over `rickroll`, and `rickroll` wins over `advert`. Send `SIGHUP` to reload the
 policy for new connections. See `ua_policy.example.json`.
 
 `DATABASE_FILE` sets the redb database path and defaults to `metroserver.db`.
 The Docker image sets it to `/app/data/metroserver.db`. The database has `0600`
-permissions. The server saves rooms and reconnect tokens every two seconds.
-A crash can lose changes since the last successful save. The database also
-stores connection counts for up to 10,000 distinct, sanitized User-Agent values.
+permissions because it holds reconnect tokens.
 
-The Rust server refuses to open or overwrite an existing Go bbolt database and
-returns an error that asks you to export and migrate it to redb. Keep a backup
-of the old database before migration.
+The server saves changed rooms and connection counts every two seconds and once
+more during a graceful shutdown. A crash can lose changes since the last
+successful save. Counts cover up to 10,000 distinct, sanitized User-Agent values.
 
-At startup, the server can migrate a legacy `server_state.json` in its working
-directory. It removes the file after it validates and saves the restored state
-to redb, so the snapshot is consumed once.
+If the file is not a redb database, such as one from the old Go server, the server
+exits with an error and leaves the file unchanged. Move it away or choose another
+`DATABASE_FILE` to start with an empty database.
 
-Offline bbolt migration uses a version-1 JSON bundle. Stop the old server before
-exporting its database. The Rust library function
-`metroserver::migrate::import_bbolt_bundle` imports the bundle into an empty redb
-database. The `BboltMigrationBundle` type defines the bundle fields, including
-room JSON, connection counts and optional legacy state. The server binary has
-no command-line importer.
+`RUST_LOG` sets the log level and defaults to `info`. Logs are JSON lines on
+standard output.
 
 `UA_ADMIN_TOKEN` enables `/uas`. Send it as a bearer token to read the connection
 counts. Without the token, `/uas` is not exposed.
@@ -96,6 +96,8 @@ original behaviour.
 | `track_revision` | `buffer_ready.track_revision` must match the latest `change_track`. |
 | `update_track` | `update_track` corrects current-track metadata without restarting it. |
 
+Metrolist requests every feature except `update_track`.
+
 A host that stays disconnected for 30 seconds is replaced by the connected
 listener with the lowest round trip; the original host takes the room back if
 they reconnect within the 15-minute grace period.
@@ -103,18 +105,35 @@ they reconnect within the 15-minute grace period.
 ## Project structure
 
 - `src/main.rs` starts the server and handles shutdown and policy reloads.
-- `src/` contains the protocol, room, playback, policy and persistence code.
-- `tests/` contains integration, protocol parity and persistence tests.
-- `build.rs` generates Rust protobuf bindings with `prost-build` and `protoc`.
-- `metroproto/` is the protobuf schema submodule.
-- `Cargo.toml` and `Cargo.lock` define and lock Rust dependencies.
-- `rust-toolchain.toml` pins the Rust compiler, rustfmt and Clippy.
+- `src/http.rs` serves `/ws`, `/health` and `/uas`, and enforces connection limits.
+- `src/websocket.rs` runs one connection, and `src/client.rs` holds its send queue.
+- `src/wire.rs` encodes and decodes envelopes, and `src/validation.rs` cleans input.
+- `src/server.rs` routes messages and keeps the registry of rooms and tokens.
+- `src/rooms.rs` handles joining, leaving, moderation, host transfers and suggestions.
+- `src/playback.rs` handles playback actions, and `src/state.rs` defines room state.
+- `src/lifecycle.rs` handles reconnects, host failover and session expiry.
+- `src/persistence.rs` converts rooms to saved records, and `src/store.rs` writes them.
+- `src/policy.rs` applies the User-Agent policy.
+- `src/config.rs` holds the limits, protocol names and environment settings.
+- `tests/` contains integration, protocol and persistence tests.
+- `build.rs` generates the protobuf bindings with `prost-build` and `protoc`.
+- `metroproto/` is the protobuf schema submodule, which Metrolist also uses.
+
+## Development
+
+CI runs these checks on every pull request:
+
+```bash
+cargo fmt --all -- --check
+cargo clippy --all-targets --locked -- -D warnings
+cargo test --locked
+```
 
 ## Docker
 
 The Docker build compiles a release binary with musl and runs it as the
 `metrolist` user, UID and GID 1000. Mount `/app/data` to keep the database across
-container replacements.
+container replacements. The image has a health check that requests `/health`.
 
 ```bash
 # Clone the repository
@@ -137,7 +156,6 @@ docker run -d \
   -p 9000:9000 \
   -e PORT=9000 \
   -e UA_POLICY_FILE=/config/ua_policy.json \
-  -e DATABASE_FILE=/app/data/metroserver.db \
   -e UA_ADMIN_TOKEN="$UA_ADMIN_TOKEN" \
   -v "$PWD/ua_policy.example.json:/config/ua_policy.json:ro" \
   -v metroserver-data:/app/data \
@@ -160,25 +178,10 @@ services:
     environment:
       - PORT=8080
       - UA_POLICY_FILE=/config/ua_policy.json
-      - DATABASE_FILE=/app/data/metroserver.db
-      - UA_ADMIN_TOKEN=${UA_ADMIN_TOKEN}
+      - UA_ADMIN_TOKEN=${UA_ADMIN_TOKEN:-}
     volumes:
       - ./ua_policy.example.json:/config/ua_policy.json:ro
       - user-agent-data:/app/data
-    healthcheck:
-      test:
-        [
-          "CMD",
-          "wget",
-          "--no-verbose",
-          "--tries=1",
-          "--spider",
-          "http://localhost:8080/health",
-        ]
-      interval: 30s
-      timeout: 3s
-      retries: 3
-      start_period: 5s
     restart: unless-stopped
     # Graceful shutdown drains clients and saves state within 10 seconds.
     stop_grace_period: 15s
