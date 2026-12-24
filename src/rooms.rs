@@ -1,269 +1,154 @@
 use crate::{
     client::{Client, broadcast},
     config::*,
-    lifecycle::{assign_host, deliver_host_change, pick_deputy, remove_user_data},
-    model::*,
-    playback::{broadcast_playback, policy_queue_snapshot},
-    policy::policy_state,
+    lifecycle::{assign_host, deliver_host, pick_deputy},
+    playback::{PlaybackEvent, send_queue_title},
     server::{
-        AppResult, RequestContext, RoomInner, Server, decode, error, generate_id,
-        generate_room_code, generate_token,
+        AppResult, Registry, RequestContext, Room, Server, current_room, decode, error,
+        generate_id, generate_room_code, generate_token, require_host, require_hosting_tier,
+        required,
     },
-    validation::{sanitize_string, to_upper_simple},
-    wire::{self, DecodedRequest, PlaybackAction, pb},
+    state::{Member, Notice, RoomInner, RoomState, Seat, Suggestion, TrackRecord},
+    validation::{sanitize_string, sanitize_track},
+    wire::{self, DecodedRequest, pb},
 };
-use std::{
-    sync::{Arc, Weak},
-    time::Instant,
-};
+use std::sync::Arc;
+
+fn clean_username(username: &str) -> AppResult<String> {
+    required(username, "missing_username", "Username is required")?;
+    let username = sanitize_string(username, MAX_USERNAME_LENGTH);
+    required(&username, "invalid_username", "Username is invalid")?;
+    Ok(username)
+}
+fn reason_or(reason: &str, default: &str) -> String {
+    let reason = sanitize_string(reason, MAX_TRACK_TITLE_LENGTH);
+    if reason.is_empty() {
+        default.into()
+    } else {
+        reason
+    }
+}
 
 impl Server {
-    pub(crate) async fn create_room(
+    pub(crate) fn create_room(
         &self,
         client: &Arc<Client>,
         request: &DecodedRequest,
         context: &mut RequestContext,
     ) -> AppResult {
-        if client.tier != crate::policy::UaTier::Allow {
-            return Err(error(
-                "host_not_allowed",
-                "This client is not allowed to host rooms",
-            ));
-        }
+        require_hosting_tier(client)?;
         let p: pb::CreateRoomPayload = decode(request, "Invalid create room payload")?;
-        if p.username.is_empty() {
-            return Err(error("missing_username", "Username is required"));
-        }
-        if client.room().is_some() {
-            return Err(error(
-                "already_in_room",
-                "Leave the current room before creating another",
-            ));
-        }
-        if client.pending_room().is_some() {
-            return Err(error(
-                "already_pending",
-                "Cancel the pending join request before creating a room",
-            ));
-        }
-        let username = sanitize_string(p.username, MAX_USERNAME_LENGTH);
-        if username.is_empty() {
-            return Err(error("invalid_username", "Username is invalid"));
-        }
-        let mut code = None;
-        for _ in 0..MAX_ROOM_CODE_ATTEMPTS {
-            let candidate = generate_room_code();
-            if !self.registry.read().rooms.contains_key(&candidate) {
-                code = Some(candidate);
-                break;
-            }
-        }
-        let code = code.ok_or_else(|| error("server_error", "Failed to create room"))?;
-        if self.registry.read().rooms.len() >= MAX_ROOMS {
+        let username = clean_username(&p.username)?;
+        let mut registry = self.registry.write();
+        client.require_unaffiliated(
+            "Leave the current room before creating another",
+            "Cancel the pending join request before creating a room",
+        )?;
+        if registry.rooms.len() >= MAX_ROOMS {
             return Err(error("room_limit_reached", "Server is at room capacity"));
         }
-        if !client.source.is_empty() {
-            let now = Instant::now();
-            let mut registry = self.registry.write();
-            if registry
-                .room_creates
-                .get(&client.source)
-                .is_none_or(|(start, _)| now.duration_since(*start) >= ROOM_CREATE_WINDOW)
-            {
-                registry
-                    .room_creates
-                    .retain(|_, (start, _)| now.duration_since(*start) < ROOM_CREATE_WINDOW);
-                registry
-                    .room_creates
-                    .insert(client.source.clone(), (now, 0));
-            }
-            let (_, count) = registry.room_creates.get_mut(&client.source).unwrap();
-            if *count >= MAX_ROOM_CREATES_PER_SOURCE {
-                return Err(error(
-                    "rate_limited",
-                    "Too many rooms created; try again in a minute",
-                ));
-            }
-            *count += 1;
+        registry.count_room_creation(client.source)?;
+        let mut room_code = generate_room_code();
+        while registry.rooms.contains_key(&room_code) {
+            room_code = generate_room_code();
         }
         let user_id = client.id();
-        let token = generate_token();
-        let mut state = RoomState::default();
-        state.room_code = code.clone();
-        state.host_id = user_id.clone();
-        state.users = vec![UserInfo {
-            user_id: user_id.clone(),
-            username: username.clone(),
-            is_host: true,
-            is_connected: true,
-        }];
-        state.last_update = self.now_ms();
-        state.volume = 1.0;
-        let room = self.new_room(
-            code.clone(),
+        let session_token = generate_token();
+        let room = Room::new(
+            room_code.clone(),
             RoomInner {
-                host: Some(client.clone()),
-                clients: [(user_id.clone(), client.clone())].into(),
-                state,
-                ..RoomInner::default()
+                members: vec![Member {
+                    id: user_id.clone(),
+                    username: username.clone(),
+                    token: session_token.clone(),
+                    seat: Seat::Online(client.clone()),
+                    notices: Vec::new(),
+                }],
+                host_id: user_id.clone(),
+                state: RoomState {
+                    last_update: self.now_ms(),
+                    volume: 1.0,
+                    ..Default::default()
+                },
+                ..Default::default()
             },
         );
-        {
-            let mut registry = self.registry.write();
-            if registry.rooms.len() >= MAX_ROOMS {
-                return Err(error("room_limit_reached", "Server is at room capacity"));
-            }
-            if registry.rooms.contains_key(&code) {
-                return Err(error("server_error", "Failed to create room"));
-            }
-            {
-                let mut identity = client.identity.write();
-                identity.affiliation_started = true;
-                if identity.room.upgrade().is_some() {
-                    return Err(error("already_in_room", "You are already in a room"));
-                }
-                if identity.pending.upgrade().is_some() {
-                    return Err(error(
-                        "already_pending",
-                        "Cancel the pending join request before creating a room",
-                    ));
-                }
-                identity.room = Arc::downgrade(&room);
-                identity.username = username;
-                identity.token = token.clone();
-            }
-            registry.active_tokens.insert(token.clone(), client.clone());
-            registry.index_token(&code, &user_id, &token);
-            registry.rooms.insert(code.clone(), room.clone());
-            self.mark_dirty(&room);
-        }
-        context.reply_pb(
+        client.set_member(&room, &user_id, &username);
+        registry.tokens.insert(session_token.clone(), room.clone());
+        self.mark_dirty(&room);
+        registry.rooms.insert(room_code.clone(), room);
+        drop(registry);
+        context.reply(
             client,
             MSG_TYPE_ROOM_CREATED,
             &pb::RoomCreatedPayload {
-                room_code: code,
+                room_code,
                 user_id,
-                session_token: token,
+                session_token,
             },
         );
         Ok(())
     }
+
     pub(crate) async fn join_room(
         &self,
         client: &Arc<Client>,
         request: &DecodedRequest,
     ) -> AppResult {
         let p: pb::JoinRoomPayload = decode(request, "Invalid join room payload")?;
-        if p.username.is_empty() {
-            return Err(error("missing_username", "Username is required"));
-        }
-        if client.room().is_some() {
-            return Err(error(
-                "already_in_room",
-                "Leave the current room before joining another",
-            ));
-        }
-        if client.pending_room().is_some() {
-            return Err(error(
-                "already_pending",
-                "You already have a pending join request",
-            ));
-        }
-        let username = sanitize_string(p.username, MAX_USERNAME_LENGTH);
-        if username.is_empty() {
-            return Err(error("invalid_username", "Username is invalid"));
-        }
-        if p.room_code.is_empty() {
-            return Err(error("missing_room_code", "Room code is required"));
-        }
-        let code = sanitize_string(to_upper_simple(&p.room_code), MAX_ROOM_CODE_LENGTH);
-        if code.is_empty() {
-            return Err(error("invalid_room_code", "Room code is invalid"));
-        }
-        let room = self
-            .registry
-            .read()
-            .rooms
-            .get(&code)
-            .cloned()
-            .ok_or_else(|| error("room_not_found", "Room not found"))?;
+        let username = clean_username(&p.username)?;
+        client.require_unaffiliated(
+            "Leave the current room before joining another",
+            "You already have a pending join request",
+        )?;
+        required(&p.room_code, "missing_room_code", "Room code is required")?;
+        let code = sanitize_string(&p.room_code, MAX_ROOM_CODE_LENGTH).to_ascii_uppercase();
+        required(&code, "invalid_room_code", "Room code is invalid")?;
+        let not_found = || error("room_not_found", "Room not found");
+        let room = self.registry.read().rooms.get(&code).cloned();
+        let room = room.ok_or_else(not_found)?;
         let _gate = room.sync_gate.lock().await;
-        let id = client.id();
-        let host = {
-            let registry = self.registry.write();
-            if !registry.registered(&room) {
-                return Err(error("room_not_found", "Room not found"));
-            }
-            client.identity.write().username = username.clone();
-            let mut inner = room.inner.write();
-            if inner.clients.contains_key(&id) {
-                return Err(error("already_in_room", "You are already in this room"));
-            }
-            if inner.pending_joins.contains_key(&id) {
-                return Err(error(
-                    "already_pending",
-                    "Your join request is already pending",
-                ));
-            }
-            if inner.members() >= MAX_CLIENTS_PER_ROOM {
-                return Err(error("room_full", "Room is full"));
-            }
-            if inner.pending_joins.len() >= MAX_PENDING_JOINS {
-                return Err(error("too_many_pending", "Too many pending join requests"));
-            }
-            if inner.state.host_id.is_empty() {
-                return Err(error("room_invalid", "Room is no longer valid"));
-            }
-            {
-                let mut identity = client.identity.write();
-                identity.affiliation_started = true;
-                if identity.room.upgrade().is_some() || identity.pending.upgrade().is_some() {
-                    return Err(error(
-                        "already_pending",
-                        "You already have a pending join request",
-                    ));
-                }
-                identity.pending = Arc::downgrade(&room);
-            }
-            inner.pending_joins.insert(id.clone(), client.clone());
-            if inner.host_disconnected_at.is_none() {
-                inner.host.clone()
-            } else {
-                None
-            }
-        };
-        if let Some(host) = host {
+        if !self.registry.read().registered(&room) {
+            return Err(not_found());
+        }
+        let mut inner = room.inner.write();
+        if inner.members.len() >= MAX_CLIENTS_PER_ROOM {
+            return Err(error("room_full", "Room is full"));
+        }
+        if inner.pending_joins.len() >= MAX_PENDING_JOINS {
+            return Err(error("too_many_pending", "Too many pending join requests"));
+        }
+        if inner.host_id.is_empty() {
+            return Err(error("room_invalid", "Room is no longer valid"));
+        }
+        let user_id = client.id();
+        client.set_pending(&room, username.clone());
+        inner.pending_joins.insert(user_id.clone(), client.clone());
+        // An absent host gets the request when it returns or is replaced.
+        if let Some(host) = inner.host() {
             host.send(
                 MSG_TYPE_JOIN_REQUEST,
-                &pb::JoinRequestPayload {
-                    user_id: id,
-                    username,
-                },
+                &pb::JoinRequestPayload { user_id, username },
                 0,
             );
         }
         Ok(())
     }
+
     pub(crate) async fn approve_join(
         &self,
         client: &Arc<Client>,
         request: &DecodedRequest,
     ) -> AppResult {
         let p: pb::ApproveJoinPayload = decode(request, "Invalid approve join payload")?;
-        if p.user_id.is_empty() {
-            return Err(error("missing_user_id", "User ID is required"));
-        }
-        let room = client
-            .room()
-            .ok_or_else(|| error("not_in_room", "You are not in a room"))?;
+        required(&p.user_id, "missing_user_id", "User ID is required")?;
+        let room = current_room(client)?;
         let _gate = room.sync_gate.lock().await;
-        let token = generate_token();
-        let (joining, state, clients, username) = {
+        let session_token = generate_token();
+        let (joining, snapshot) = {
             let mut registry = self.registry.write();
             let mut inner = room.inner.write();
-            if !inner.is_host(client) {
-                return Err(error("not_host", "Only the host can approve join requests"));
-            }
+            require_host(&inner, client, "Only the host can approve join requests")?;
             let joining = inner
                 .pending_joins
                 .get(&p.user_id)
@@ -271,273 +156,168 @@ impl Server {
                 .ok_or_else(|| error("join_request_not_found", "Join request not found"))?;
             if joining.is_closed() {
                 inner.pending_joins.remove(&p.user_id);
-                joining.identity.write().pending = Weak::new();
+                joining.clear_affiliation();
                 return Err(error("user_disconnected", "User has disconnected"));
             }
-            if inner.members() >= MAX_CLIENTS_PER_ROOM {
+            if inner.members.len() >= MAX_CLIENTS_PER_ROOM {
                 return Err(error("room_full", "Room is full"));
             }
-            let username = {
-                let mut identity = joining.identity.write();
-                identity.affiliation_started = true;
-                if identity.room.upgrade().is_some() {
-                    inner.pending_joins.remove(&p.user_id);
-                    identity.pending = Weak::new();
-                    return Err(error(
-                        "user_unavailable",
-                        "User already joined another room",
-                    ));
-                }
-                identity.room = Arc::downgrade(&room);
-                identity.pending = Weak::new();
-                identity.token = token.clone();
-                identity.username.clone()
-            };
             inner.pending_joins.remove(&p.user_id);
-            inner.clients.insert(p.user_id.clone(), joining.clone());
-            inner.empty_since = None;
-            inner.state.users.push(UserInfo {
-                user_id: p.user_id.clone(),
-                username: username.clone(),
-                is_host: false,
-                is_connected: true,
-            });
-            registry
-                .active_tokens
-                .insert(token.clone(), joining.clone());
-            registry.index_token(&room.code, &p.user_id, &token);
-            self.mark_dirty(&room);
-            let clients = inner
-                .clients()
-                .into_iter()
-                .filter(|c| !Arc::ptr_eq(c, &joining))
-                .collect::<Vec<_>>();
-            (
-                joining,
-                inner.state.live_snapshot(self.now_ms()),
-                clients,
+            let username = joining.username();
+            joining.set_member(&room, &p.user_id, &username);
+            broadcast(
+                inner.online(),
+                MSG_TYPE_USER_JOINED,
+                &pb::UserJoinedPayload {
+                    user_id: p.user_id.clone(),
+                    username: username.clone(),
+                },
+            );
+            inner.members.push(Member {
+                id: p.user_id.clone(),
                 username,
-            )
+                token: session_token.clone(),
+                seat: Seat::Online(joining.clone()),
+                notices: Vec::new(),
+            });
+            registry.tokens.insert(session_token.clone(), room.clone());
+            self.mark_dirty(&room);
+            (joining, inner.snapshot(self.now_ms()))
         };
-        let rewritten = policy_state(&state, joining.tier, &joining.policy.advert_title);
         joining.send_payload(
             MSG_TYPE_JOIN_APPROVED,
-            wire::encode_join_approved(&room.code, &p.user_id, &token, Some(&rewritten)),
+            wire::encode_join_approved(
+                &pb::JoinApprovedPayload {
+                    room_code: room.code.clone(),
+                    user_id: p.user_id,
+                    session_token,
+                    state: None,
+                },
+                &snapshot.encode_for(&joining, &room.code),
+            ),
             0,
         );
-        policy_queue_snapshot(&joining, &state);
-        broadcast(
-            &clients,
-            MSG_TYPE_USER_JOINED,
-            &pb::UserJoinedPayload {
-                user_id: p.user_id,
-                username,
-            },
-        );
+        send_queue_title(&joining, &snapshot.state);
         Ok(())
     }
+
     pub(crate) async fn reject_join(
         &self,
         client: &Arc<Client>,
         request: &DecodedRequest,
     ) -> AppResult {
         let p: pb::RejectJoinPayload = decode(request, "Invalid reject join payload")?;
-        if p.user_id.is_empty() {
-            return Err(error("missing_user_id", "User ID is required"));
-        }
-        let room = client
-            .room()
-            .ok_or_else(|| error("not_in_room", "You are not in a room"))?;
+        required(&p.user_id, "missing_user_id", "User ID is required")?;
+        let room = current_room(client)?;
         let _gate = room.sync_gate.lock().await;
-        let joining = {
-            let inner = room.inner.read();
-            if !inner.is_host(client) {
-                return Err(error("not_host", "Only the host can reject join requests"));
-            }
-            inner
-                .pending_joins
-                .get(&p.user_id)
-                .cloned()
-                .ok_or_else(|| error("join_request_not_found", "Join request not found"))?
-        };
-        let mut reason = sanitize_string(p.reason, MAX_TRACK_TITLE_LENGTH);
-        if reason.is_empty() {
-            reason = DEFAULT_JOIN_REJECTION.into();
-        }
-        joining.send(
-            MSG_TYPE_JOIN_REJECTED,
-            &pb::JoinRejectedPayload { reason },
-            0,
-        );
-        room.inner.write().pending_joins.remove(&p.user_id);
-        joining.identity.write().pending = Weak::new();
+        let mut inner = room.inner.write();
+        require_host(&inner, client, "Only the host can reject join requests")?;
+        let joining = inner
+            .pending_joins
+            .remove(&p.user_id)
+            .ok_or_else(|| error("join_request_not_found", "Join request not found"))?;
+        reject_applicant(&joining, &reason_or(&p.reason, DEFAULT_JOIN_REJECTION));
         Ok(())
     }
+
     pub(crate) async fn transfer_host(
         &self,
         client: &Arc<Client>,
         request: &DecodedRequest,
     ) -> AppResult {
         let p: pb::TransferHostPayload = decode(request, "Invalid transfer host payload")?;
-        if p.new_host_id.is_empty() {
-            return Err(error("missing_user_id", "New host user ID is required"));
-        }
-        let room = client
-            .room()
-            .ok_or_else(|| error("not_in_room", "You are not in a room"))?;
+        required(
+            &p.new_host_id,
+            "missing_user_id",
+            "New host user ID is required",
+        )?;
+        let room = current_room(client)?;
         let _gate = room.sync_gate.lock().await;
-        let (change, clients) = {
-            let mut inner = room.inner.write();
-            if !inner.is_host(client) {
-                return Err(error("not_host", "Only the host can transfer ownership"));
-            }
-            if p.new_host_id == client.id() {
-                return Err(error("cannot_transfer_to_self", "You are already the host"));
-            }
-            let target = inner
-                .clients
-                .get(&p.new_host_id)
-                .filter(|c| !c.is_closed())
-                .cloned()
-                .ok_or_else(|| error("user_not_found", "Target user not found in room"))?;
-            if !target.can_host() {
-                return Err(error(
-                    "host_not_allowed",
-                    "That user's client is not allowed to host rooms",
-                ));
-            }
-            inner.owner_id.clear();
-            let change = assign_host(&mut inner, Some(target));
-            self.mark_dirty(&room);
-            (change, inner.clients())
-        };
-        deliver_host_change(&clients, change);
+        let mut inner = room.inner.write();
+        require_host(&inner, client, "Only the host can transfer ownership")?;
+        if p.new_host_id == inner.host_id {
+            return Err(error("cannot_transfer_to_self", "You are already the host"));
+        }
+        let target = inner
+            .member(&p.new_host_id)
+            .and_then(Member::client)
+            .filter(|target| !target.is_closed())
+            .ok_or_else(|| error("user_not_found", "Target user not found in room"))?;
+        if !target.can_host() {
+            return Err(error(
+                "host_not_allowed",
+                "That user's client is not allowed to host rooms",
+            ));
+        }
+        inner.owner_id.clear();
+        let changed = assign_host(&mut inner, p.new_host_id);
+        deliver_host(&inner, changed, None);
+        self.mark_dirty(&room);
         Ok(())
     }
+
     pub(crate) async fn kick_user(
         &self,
         client: &Arc<Client>,
         request: &DecodedRequest,
     ) -> AppResult {
         let p: pb::KickUserPayload = decode(request, "Invalid kick user payload")?;
-        if p.user_id.is_empty() {
-            return Err(error("missing_user_id", "User ID is required"));
-        }
-        let room = client
-            .room()
-            .ok_or_else(|| error("not_in_room", "You are not in a room"))?;
+        required(&p.user_id, "missing_user_id", "User ID is required")?;
+        let room = current_room(client)?;
         let _gate = room.sync_gate.lock().await;
-        let (target, username) = {
-            let inner = room.inner.read();
-            if !inner.is_host(client) {
-                return Err(error("not_host", "Only the host can kick users"));
-            }
-            if p.user_id == client.id() {
-                return Err(error("cannot_kick_self", "You cannot kick yourself"));
-            }
-            let target = inner.clients.get(&p.user_id).cloned();
-            let username = if let Some(target) = &target {
-                target.username()
-            } else {
-                inner
-                    .disconnected
-                    .get(&p.user_id)
-                    .ok_or_else(|| error("user_not_found", "User not found in room"))?
-                    .username
-                    .clone()
-            };
-            (target, username)
-        };
-        let mut reason = sanitize_string(p.reason, MAX_TRACK_TITLE_LENGTH);
-        if reason.is_empty() {
-            reason = DEFAULT_KICK_REASON.into();
+        let mut registry = self.registry.write();
+        let mut inner = room.inner.write();
+        require_host(&inner, client, "Only the host can kick users")?;
+        if p.user_id == inner.host_id {
+            return Err(error("cannot_kick_self", "You cannot kick yourself"));
         }
-        if let Some(target) = &target {
-            target.send(MSG_TYPE_KICKED, &pb::KickedPayload { reason }, 0);
+        let member = registry
+            .remove_member(&mut inner, &p.user_id)
+            .ok_or_else(|| error("user_not_found", "User not found in room"))?;
+        self.mark_dirty(&room);
+        if let Some(target) = member.client() {
+            target.send(
+                MSG_TYPE_KICKED,
+                &pb::KickedPayload {
+                    reason: reason_or(&p.reason, DEFAULT_KICK_REASON),
+                },
+                0,
+            );
+            target.clear_affiliation();
         }
-        let clients = {
-            let mut registry = self.registry.write();
-            let mut inner = room.inner.write();
-            inner.clients.remove(&p.user_id);
-            inner.disconnected.remove(&p.user_id);
-            registry.revoke_user(&room.code, &p.user_id);
-            remove_user_data(&mut inner, &p.user_id);
-            if let Some(target) = target {
-                target.identity.write().room = Weak::new();
-            }
-            self.mark_dirty(&room);
-            inner.clients()
-        };
-        broadcast(
-            &clients,
-            MSG_TYPE_USER_LEFT,
-            &pb::UserLeftPayload {
-                user_id: p.user_id,
-                username,
-            },
-        );
+        announce_departure(&inner, member);
         Ok(())
     }
+
     pub(crate) async fn leave_room(&self, client: &Arc<Client>) {
-        if client.room().is_none() {
-            self.remove_pending_join(client).await;
-            if client.room().is_none() {
-                client.identity.write().id = generate_id("user");
-                return;
-            }
-        }
+        self.cancel_join(client).await;
         let Some(room) = client.room() else {
+            // A host may still act on the withdrawn request, so the next one gets a new ID.
+            client.set_id(generate_id("user"));
             return;
         };
         let _gate = room.sync_gate.lock().await;
-        let id = client.id();
-        let username = client.username();
-        let (clients, change, empty, dead) = {
-            let mut registry = self.registry.write();
-            let mut inner = room.inner.write();
-            if !inner.active(client) {
-                client.identity.write().room = Weak::new();
-                return;
-            }
-            let was_host = inner.is_host(client);
-            inner.clients.remove(&id);
-            inner.pending_joins.remove(&id);
-            inner.disconnected.remove(&id);
-            remove_user_data(&mut inner, &id);
-            registry.revoke_user(&room.code, &id);
-            client.identity.write().room = Weak::new();
-            let change = if was_host {
-                let deputy = pick_deputy(&inner.clients);
-                Some(assign_host(&mut inner, deputy))
-            } else {
-                None
-            };
-            let empty = inner.clients.is_empty() && inner.disconnected.is_empty();
-            if empty {
-                inner.empty_since = Some(GoTime::now());
-            }
-            self.mark_dirty(&room);
-            (inner.clients(), change, empty, inner.dead())
-        };
-        if empty {
-            self.delete_room_if_empty(&room);
+        let mut registry = self.registry.write();
+        let mut inner = room.inner.write();
+        client.clear_affiliation();
+        let Some(id) = inner.seat_of(client).map(|member| member.id.clone()) else {
             return;
-        }
-        broadcast(
-            &clients,
-            MSG_TYPE_USER_LEFT,
-            &pb::UserLeftPayload {
-                user_id: id,
-                username,
-            },
-        );
-        if let Some(change) = change {
-            deliver_host_change(&clients, change);
-        }
-        if dead {
-            self.close_room(&room, ROOM_CLOSED_REASON);
+        };
+        self.remove_and_announce(&mut registry, &room, &mut inner, &id);
+    }
+
+    /// Withdraws a pending join request, if the host has not decided it yet.
+    pub(crate) async fn cancel_join(&self, client: &Arc<Client>) {
+        let Some(room) = client.pending_room() else {
+            return;
+        };
+        let _gate = room.sync_gate.lock().await;
+        let mut inner = room.inner.write();
+        if inner.pending_joins.remove(&client.id()).is_some() {
+            client.clear_affiliation();
         }
     }
+
     pub(crate) async fn suggest_track(
         &self,
         client: &Arc<Client>,
@@ -545,84 +325,71 @@ impl Server {
         context: &mut RequestContext,
     ) -> AppResult {
         let p: pb::SuggestTrackPayload = decode(request, "Invalid suggest track payload")?;
-        let room = client
-            .room()
-            .ok_or_else(|| error("not_in_room", "You are not in a room"))?;
+        let room = current_room(client)?;
         let track = p
             .track_info
             .ok_or_else(|| error("missing_track_info", "Track info is required"))?;
-        let track = TrackRecord::new(track.into())
+        let track = sanitize_track(track)
             .ok_or_else(|| error("invalid_track_info", "Track must have ID and title"))?;
         let _gate = room.sync_gate.lock().await;
-        let id = client.id();
-        let (suggestion, host, duplicate) = {
-            let mut inner = room.inner.write();
-            if !inner.active(client) {
-                return Err(error("not_in_room", "You are not in a room"));
-            }
-            if inner.state.host_id == id {
-                return Ok(());
-            }
-            let mine: Vec<_> = inner
+        let mut inner = room.inner.write();
+        let member = inner
+            .seat_of(client)
+            .ok_or_else(|| error("not_in_room", "You are not in a room"))?;
+        if member.id == inner.host_id {
+            return Ok(());
+        }
+        let acknowledged = client.has_feature(FEATURE_SUGGESTION_ACK);
+        let mine = || {
+            inner
                 .suggestions
-                .values()
-                .filter(|s| s.from_user_id == id)
-                .collect();
-            if let Some(existing) = mine
                 .iter()
-                .find(|s| s.track.as_ref().is_some_and(|t| t.id() == track.id()))
-            {
-                if !client.has_feature(FeatureFlags::SUGGESTION_ACK) {
-                    return Err(error(
-                        "duplicate_suggestion",
-                        "You already suggested this track",
-                    ));
-                }
-                ((**existing).clone(), None, true)
-            } else {
-                if inner.suggestions.len() >= MAX_PENDING_SUGGESTIONS {
-                    return Err(error("suggestions_full", "Too many pending suggestions"));
-                }
-                if mine.len() >= MAX_SUGGESTIONS_PER_USER {
-                    return Err(error(
-                        "too_many_suggestions",
-                        "You have too many pending suggestions",
-                    ));
-                }
-                let suggestion = Suggestion {
-                    id: generate_id("sug"),
-                    from_user_id: id,
-                    from_username: client.username(),
-                    track: Some(track),
-                };
-                inner
-                    .suggestions
-                    .insert(suggestion.id.clone(), suggestion.clone());
-                self.mark_dirty(&room);
-                let host = if inner.host_disconnected_at.is_none() {
-                    inner.host.clone()
-                } else {
-                    None
-                };
-                (suggestion, host, false)
-            }
+                .filter(|s| s.from_user_id == member.id)
         };
-        if client.has_feature(FeatureFlags::SUGGESTION_ACK) {
+        let suggestion = if let Some(existing) = mine().find(|s| s.track.id == track.id) {
+            if !acknowledged {
+                return Err(error(
+                    "duplicate_suggestion",
+                    "You already suggested this track",
+                ));
+            }
+            existing.clone()
+        } else {
+            if inner.suggestions.len() >= MAX_PENDING_SUGGESTIONS {
+                return Err(error("suggestions_full", "Too many pending suggestions"));
+            }
+            if mine().count() >= MAX_SUGGESTIONS_PER_USER {
+                return Err(error(
+                    "too_many_suggestions",
+                    "You have too many pending suggestions",
+                ));
+            }
+            let suggestion = Suggestion {
+                id: generate_id("sug"),
+                from_user_id: member.id.clone(),
+                from_username: member.username.clone(),
+                track,
+            };
+            inner.suggestions.push(suggestion.clone());
+            self.mark_dirty(&room);
+            if let Some(host) = inner.host() {
+                send_suggestion(host, &suggestion);
+            }
+            suggestion
+        };
+        if acknowledged {
             context.reply(
                 client,
                 MSG_TYPE_SUGGESTION_SUBMITTED,
-                wire::encode_suggestion_submitted(&suggestion.id, suggestion.track.as_deref()),
-            );
-        }
-        if !duplicate && let Some(host) = host {
-            host.send_payload(
-                MSG_TYPE_SUGGESTION_RECEIVED,
-                wire::encode_suggestion_received(&suggestion),
-                0,
+                &pb::SuggestionSubmittedPayload {
+                    suggestion_id: suggestion.id,
+                    track_info: Some(suggestion.track),
+                },
             );
         }
         Ok(())
     }
+
     pub(crate) async fn approve_suggestion(
         &self,
         client: &Arc<Client>,
@@ -630,113 +397,222 @@ impl Server {
     ) -> AppResult {
         let p: pb::ApproveSuggestionPayload =
             decode(request, "Invalid approve suggestion payload")?;
-        if p.suggestion_id.is_empty() {
-            return Err(error("missing_suggestion_id", "Suggestion ID is required"));
-        }
-        let room = client
-            .room()
-            .ok_or_else(|| error("not_in_room", "You are not in a room"))?;
+        required(
+            &p.suggestion_id,
+            "missing_suggestion_id",
+            "Suggestion ID is required",
+        )?;
+        let room = current_room(client)?;
         let _gate = room.sync_gate.lock().await;
-        let (suggestion, payload, clients) = {
+        let (author, notice, event, clients) = {
             let mut inner = room.inner.write();
-            if !inner.is_host(client) {
-                return Err(error("not_host", "Only the host can approve suggestions"));
-            }
-            let mut suggestion = inner
-                .suggestions
-                .get(&p.suggestion_id)
-                .cloned()
-                .ok_or_else(|| error("suggestion_not_found", "Suggestion not found"))?;
-            if let Some(track) = &suggestion.track {
-                if inner.state.queue().len() >= MAX_QUEUE_SIZE {
-                    return Err(error("queue_full", "Queue is full"));
-                }
-                if inner
-                    .state
-                    .current_track()
-                    .is_some_and(|t| t.id() == track.id())
-                    || inner.state.queue().iter().any(|t| t.id() == track.id())
-                {
-                    return Err(error(
-                        "duplicate_track",
-                        "Track is already playing or queued",
-                    ));
-                }
-                let mut info = track.to_info();
-                info.suggested_by = suggestion.from_username.clone();
-                let track = TrackRecord::from_persisted(info);
-                if inner
-                    .state
-                    .queue()
-                    .wire_size()
-                    .saturating_add(track.wire_cost())
-                    > MAX_QUEUE_BYTES
-                {
-                    return Err(error("queue_too_large", "Queue is too large"));
-                }
-                let mut queue = inner.state.queue().tracks().to_vec();
-                queue.insert(0, track.clone());
-                inner.state.set_queue(QueueRecord::new(queue));
-                suggestion.track = Some(track);
-            }
-            inner.suggestions.remove(&p.suggestion_id);
-            inner.state.revision = inner.state.revision.wrapping_add(1);
-            let payload = PlaybackAction {
-                action: ACTION_QUEUE_ADD.into(),
-                track_info: suggestion.track.clone(),
-                insert_next: true,
-                queue: (!inner.state.queue().is_empty()).then(|| inner.state.queue().clone()),
-                server_time: self.now_ms(),
-                revision: inner.state.revision,
-                ..PlaybackAction::default()
+            require_host(&inner, client, "Only the host can approve suggestions")?;
+            let index = suggestion_index(&inner, &p.suggestion_id)?;
+            let suggestion = &inner.suggestions[index];
+            let info = pb::TrackInfo {
+                suggested_by: suggestion.from_username.clone(),
+                ..suggestion.track.clone()
             };
+            let track = TrackRecord::new(info.clone());
+            inner.state.enqueue(track.clone(), true)?;
+            let suggestion = inner.suggestions.remove(index);
+            inner.state.revision += 1;
             self.mark_dirty(&room);
-            (suggestion, payload, inner.clients())
-        };
-        broadcast_playback(&clients, &payload);
-        self.deliver_notice(
-            &room,
-            &suggestion.from_user_id,
-            PendingNotice::Approved {
+            let event = PlaybackEvent {
+                message: pb::PlaybackActionPayload {
+                    action: ACTION_QUEUE_ADD.into(),
+                    insert_next: true,
+                    server_time: self.now_ms(),
+                    revision: inner.state.revision,
+                    ..Default::default()
+                },
+                track: Some(track),
+                queue: inner.state.queue.clone(),
+            };
+            let notice = Notice::Approved {
                 suggestion_id: suggestion.id,
-                track: suggestion.track,
-            },
-        );
+                track: info,
+            };
+            let clients = inner.online().cloned().collect::<Vec<_>>();
+            (suggestion.from_user_id, notice, event, clients)
+        };
+        event.broadcast(&clients);
+        self.deliver_notice(&room, &author, notice);
         Ok(())
     }
+
     pub(crate) async fn reject_suggestion(
         &self,
         client: &Arc<Client>,
         request: &DecodedRequest,
     ) -> AppResult {
         let p: pb::RejectSuggestionPayload = decode(request, "Invalid reject suggestion payload")?;
-        if p.suggestion_id.is_empty() {
-            return Err(error("missing_suggestion_id", "Suggestion ID is required"));
-        }
-        let room = client
-            .room()
-            .ok_or_else(|| error("not_in_room", "You are not in a room"))?;
+        required(
+            &p.suggestion_id,
+            "missing_suggestion_id",
+            "Suggestion ID is required",
+        )?;
+        let room = current_room(client)?;
         let _gate = room.sync_gate.lock().await;
         let suggestion = {
             let mut inner = room.inner.write();
-            if !inner.is_host(client) {
-                return Err(error("not_host", "Only the host can reject suggestions"));
-            }
-            let suggestion = inner
-                .suggestions
-                .remove(&p.suggestion_id)
-                .ok_or_else(|| error("suggestion_not_found", "Suggestion not found"))?;
+            require_host(&inner, client, "Only the host can reject suggestions")?;
+            let index = suggestion_index(&inner, &p.suggestion_id)?;
             self.mark_dirty(&room);
-            suggestion
+            inner.suggestions.remove(index)
         };
         self.deliver_notice(
             &room,
             &suggestion.from_user_id,
-            PendingNotice::Rejected {
-                suggestion_id: p.suggestion_id,
-                reason: sanitize_string(p.reason, MAX_TRACK_TITLE_LENGTH),
+            Notice::Rejected {
+                suggestion_id: suggestion.id,
+                reason: sanitize_string(&p.reason, MAX_TRACK_TITLE_LENGTH),
             },
         );
         Ok(())
+    }
+
+    /// Keeps the outcome for a member who is away, or whose connection just overflowed.
+    fn deliver_notice(&self, room: &Room, author: &str, notice: Notice) {
+        let mut inner = room.inner.write();
+        let Some(member) = inner.member_mut(author) else {
+            return;
+        };
+        if member.client().is_some_and(|c| send_notice(c, &notice)) {
+            return;
+        }
+        if member.notices.len() < MAX_SUGGESTIONS_PER_USER {
+            member.notices.push(notice);
+            self.mark_dirty(room);
+        }
+    }
+
+    /// Removes a member for good, tells the others, and replaces the host if it was the one.
+    pub(crate) fn remove_and_announce(
+        &self,
+        registry: &mut Registry,
+        room: &Arc<Room>,
+        inner: &mut RoomInner,
+        id: &str,
+    ) {
+        let Some(member) = registry.remove_member(inner, id) else {
+            return;
+        };
+        self.mark_dirty(room);
+        announce_departure(inner, member);
+        if inner.host_id == id {
+            let deputy = pick_deputy(inner).unwrap_or_default();
+            let changed = assign_host(inner, deputy);
+            deliver_host(inner, changed, None);
+        }
+        self.close_if_abandoned(registry, room, inner);
+    }
+
+    /// Ends a room without members, or one whose members can never host it.
+    pub(crate) fn close_if_abandoned(
+        &self,
+        registry: &mut Registry,
+        room: &Arc<Room>,
+        inner: &mut RoomInner,
+    ) {
+        let reason = if inner.members.is_empty() {
+            ROOM_UNAVAILABLE_REASON
+        } else if inner.host_id.is_empty() && inner.members.iter().all(|m| m.client().is_some()) {
+            ROOM_CLOSED_REASON
+        } else {
+            return;
+        };
+        registry.rooms.remove(&room.code);
+        self.mark_dirty(room);
+        for member in inner.members.drain(..) {
+            registry.tokens.remove(&member.token);
+            if let Some(client) = member.client() {
+                let reason = reason.into();
+                client.send(MSG_TYPE_KICKED, &pb::KickedPayload { reason }, 0);
+                client.clear_affiliation();
+            }
+        }
+        for applicant in std::mem::take(&mut inner.pending_joins).into_values() {
+            reject_applicant(&applicant, reason);
+        }
+    }
+}
+
+impl Registry {
+    fn remove_member(&mut self, inner: &mut RoomInner, id: &str) -> Option<Member> {
+        let index = inner.members.iter().position(|member| member.id == id)?;
+        let member = inner.members.remove(index);
+        self.tokens.remove(&member.token);
+        inner.suggestions.retain(|s| s.from_user_id != id);
+        if inner.owner_id == id {
+            inner.owner_id.clear();
+        }
+        Some(member)
+    }
+}
+
+fn announce_departure(inner: &RoomInner, member: Member) {
+    broadcast(
+        inner.online(),
+        MSG_TYPE_USER_LEFT,
+        &pb::UserLeftPayload {
+            user_id: member.id,
+            username: member.username,
+        },
+    );
+}
+fn reject_applicant(applicant: &Client, reason: &str) {
+    applicant.send(
+        MSG_TYPE_JOIN_REJECTED,
+        &pb::JoinRejectedPayload {
+            reason: reason.into(),
+        },
+        0,
+    );
+    applicant.clear_affiliation();
+}
+fn suggestion_index(inner: &RoomInner, id: &str) -> AppResult<usize> {
+    inner
+        .suggestions
+        .iter()
+        .position(|suggestion| suggestion.id == id)
+        .ok_or_else(|| error("suggestion_not_found", "Suggestion not found"))
+}
+pub(crate) fn send_suggestion(host: &Client, suggestion: &Suggestion) {
+    host.send(
+        MSG_TYPE_SUGGESTION_RECEIVED,
+        &pb::SuggestionReceivedPayload {
+            suggestion_id: suggestion.id.clone(),
+            from_user_id: suggestion.from_user_id.clone(),
+            from_username: suggestion.from_username.clone(),
+            track_info: Some(suggestion.track.clone()),
+        },
+        0,
+    );
+}
+pub(crate) fn send_notice(client: &Client, notice: &Notice) -> bool {
+    match notice.clone() {
+        Notice::Approved {
+            suggestion_id,
+            track,
+        } => client.send(
+            MSG_TYPE_SUGGESTION_APPROVED,
+            &pb::SuggestionApprovedPayload {
+                suggestion_id,
+                track_info: Some(track),
+            },
+            0,
+        ),
+        Notice::Rejected {
+            suggestion_id,
+            reason,
+        } => client.send(
+            MSG_TYPE_SUGGESTION_REJECTED,
+            &pb::SuggestionRejectedPayload {
+                suggestion_id,
+                reason,
+            },
+            0,
+        ),
     }
 }

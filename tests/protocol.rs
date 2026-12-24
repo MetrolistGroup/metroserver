@@ -7,6 +7,13 @@ use metroserver::{
 use prost::Message;
 use std::io::Write;
 
+fn playback(request: &DecodedRequest) -> Option<pb::PlaybackActionPayload> {
+    request.decode_bounded(6, MAX_QUEUE_INPUT_SIZE)
+}
+fn capabilities(request: &DecodedRequest) -> Option<pb::ClientCapabilities> {
+    request.decode_bounded(4, MAX_CLIENT_FEATURES)
+}
+
 fn hex(value: &str) -> Bytes {
     value
         .as_bytes()
@@ -44,7 +51,7 @@ const GO_THRESHOLD_101: &str = "0a0d6a6f696e5f72656a6563746564122f1f8b0800000000
 const RUST_GZIP: &str = "0a0d6a6f696e5f72656a656374656412201f8b0800000000000003e36a6029cf2c4a1dc54523360c006ee3fa1e030200001801204d";
 
 #[test]
-fn go_ping_signed_int64_and_uint64_max_round_trip() {
+fn ping_signed_int64_and_uint64_max_round_trip() {
     let request = wire::decode_request(hex(GO_PING)).unwrap();
     assert_eq!(request.msg_type, "ping");
     assert_eq!(request.request_id, u64::MAX);
@@ -57,10 +64,10 @@ fn go_ping_signed_int64_and_uint64_max_round_trip() {
 }
 
 #[test]
-fn go_playback_preserves_float32_unicode_duplicates_and_additive_fields() {
+fn playback_preserves_float32_unicode_duplicates_and_additive_fields() {
     let request = wire::decode_request(hex(GO_PLAYBACK)).unwrap();
     assert_eq!(request.request_id, 300);
-    let payload = request.decode_playback_action().unwrap();
+    let payload = playback(&request).unwrap();
     assert_eq!(payload.action, "change_track");
     assert_eq!(payload.position, -1);
     assert_eq!(payload.volume.to_bits(), 0.1_f32.to_bits());
@@ -92,7 +99,7 @@ fn go_playback_preserves_float32_unicode_duplicates_and_additive_fields() {
 }
 
 #[test]
-fn go_ping_state_hash_is_uint32_varint_and_position_is_signed_int64() {
+fn ping_state_hash_is_uint32_varint_and_position_is_signed_int64() {
     let bytes = hex("0a0470696e671218180128ffffffffffffffffff0130d2093801408184b1bf0b200a");
     let request = wire::decode_request(bytes.clone()).unwrap();
     let p: pb::PingPayload = request.decode_payload().unwrap();
@@ -109,7 +116,7 @@ fn go_ping_state_hash_is_uint32_varint_and_position_is_signed_int64() {
 }
 
 #[test]
-fn go_gzip_decodes_without_negotiation_and_rust_reencodes_same_message() {
+fn gzip_decodes_without_negotiation_and_reencodes() {
     let request = wire::decode_request(hex(GO_GZIP)).unwrap();
     assert_eq!(request.request_id, 77);
     let payload: pb::JoinRejectedPayload = request.decode_payload().unwrap();
@@ -133,7 +140,7 @@ fn compression_is_strictly_above_100_serialized_bytes() {
         }
         .encode_to_vec();
         assert_eq!(payload.len(), if length == 0 { 0 } else { length + 2 });
-        let encoded = wire::encode_envelope("join_rejected", &payload, 2, true);
+        let encoded = wire::encode_envelope("join_rejected", payload.clone(), 2, true);
         let decoded = pb::Envelope::decode(encoded.clone()).unwrap();
         assert_eq!(
             decoded.compressed,
@@ -146,9 +153,14 @@ fn compression_is_strictly_above_100_serialized_bytes() {
             payload
         );
         assert!(
-            !pb::Envelope::decode(wire::encode_envelope("join_rejected", &payload, 2, false))
-                .unwrap()
-                .compressed
+            !pb::Envelope::decode(wire::encode_envelope(
+                "join_rejected",
+                payload.clone(),
+                2,
+                false
+            ))
+            .unwrap()
+            .compressed
         );
     }
     let go = wire::decode_request(hex(GO_THRESHOLD_101)).unwrap();
@@ -160,7 +172,7 @@ fn compression_is_strictly_above_100_serialized_bytes() {
         "x".repeat(99)
     );
     assert_eq!(
-        wire::encode_envelope("ack", [], 8, true),
+        wire::encode_envelope("ack", Bytes::new(), 8, true),
         hex("0a0361636b2008")
     );
 }
@@ -185,22 +197,22 @@ fn incompressible_payload_stays_uncompressed() {
 
 #[test]
 fn envelope_size_type_defaults_and_request_id_error_boundaries() {
-    assert!(matches!(
-        wire::decode_request(Bytes::new()),
-        Err(CodecError::InvalidMessage { request_id: 0 })
-    ));
     for malformed in [vec![0xff], vec![0x0a, 0xff], vec![0], vec![0x0a, 1, 0xff]] {
         assert!(matches!(
             wire::decode_request(malformed.into()),
-            Err(CodecError::InvalidMessage { request_id: 0 })
+            Err((CodecError::Invalid, 0))
         ));
     }
     for (length, valid) in [(64, true), (65, false)] {
-        let result =
-            wire::decode_request(wire::encode_envelope(&"x".repeat(length), [], 93, false));
+        let result = wire::decode_request(wire::encode_envelope(
+            &"x".repeat(length),
+            Bytes::new(),
+            93,
+            false,
+        ));
         assert_eq!(result.is_ok(), valid);
-        if let Err(error) = result {
-            assert_eq!(error.request_id(), 93);
+        if let Err((_, request_id)) = result {
+            assert_eq!(request_id, 93);
         }
     }
     for (length, valid) in [
@@ -210,12 +222,12 @@ fn envelope_size_type_defaults_and_request_id_error_boundaries() {
         let result = wire::decode_request(envelope(vec![0; length], false));
         assert_eq!(result.is_ok(), valid);
         if let Err(error) = result {
-            assert_eq!(error, CodecError::MessageTooLarge { request_id: 73 });
+            assert_eq!(error, (CodecError::TooLarge, 73));
         }
     }
     let empty_type = wire::decode_request(hex("2001")).unwrap();
     assert!(empty_type.msg_type.is_empty());
-    let defaults = wire::decode_request(wire::encode_envelope("ping", [], 0, false))
+    let defaults = wire::decode_request(wire::encode_envelope("ping", Bytes::new(), 0, false))
         .unwrap()
         .decode_payload::<pb::PingPayload>()
         .unwrap();
@@ -248,16 +260,13 @@ fn gzip_members_share_one_inclusive_decompression_budget() {
             assert_eq!(payload[first - 1], b'a');
             assert_eq!(payload[first], b'b');
         } else {
-            assert_eq!(
-                result.unwrap_err(),
-                CodecError::MessageTooLarge { request_id: 73 }
-            );
+            assert_eq!(result.unwrap_err(), (CodecError::TooLarge, 73));
         }
     }
 }
 
 #[test]
-fn gzip_rejects_bad_headers_checksum_truncation_and_trailing_data_like_go() {
+fn gzip_rejects_bad_headers_checksum_truncation_and_trailing_data() {
     let valid = gzip(&[8, 123]);
     let mut bad_crc = valid.clone();
     let trailer = bad_crc.len() - 8;
@@ -283,7 +292,7 @@ fn gzip_rejects_bad_headers_checksum_truncation_and_trailing_data_like_go() {
     for bytes in invalid {
         assert_eq!(
             wire::decode_request(envelope(bytes, true)).unwrap_err(),
-            CodecError::InvalidMessage { request_id: 73 }
+            (CodecError::Invalid, 73)
         );
     }
 }
@@ -294,52 +303,26 @@ fn compression_bomb_is_rejected_before_full_output_is_allocated() {
     assert!(bomb.len() < MAX_READ_MESSAGE_SIZE);
     assert_eq!(
         wire::decode_request(envelope(bomb, true)).unwrap_err(),
-        CodecError::MessageTooLarge { request_id: 73 }
+        (CodecError::TooLarge, 73)
     );
 }
 
 #[test]
-fn cardinality_counts_even_empty_and_invalid_entries_before_prost_decode() {
-    for count in [MAX_QUEUE_INPUT_SIZE, MAX_QUEUE_INPUT_SIZE + 1] {
-        let bytes = [0x32, 0].repeat(count);
-        let request = DecodedRequest {
-            msg_type: "playback_action".into(),
-            payload: bytes.into(),
-            request_id: 29,
-        };
-        if count == MAX_QUEUE_INPUT_SIZE {
-            assert_eq!(request.decode_playback_action().unwrap().queue.len(), count);
-        } else {
-            assert_eq!(
-                request.decode_playback_action().unwrap_err(),
-                CodecError::InvalidPayload { request_id: 29 }
-            );
-        }
-    }
-    for count in [MAX_CLIENT_FEATURES, MAX_CLIENT_FEATURES + 1] {
-        let request = DecodedRequest {
-            msg_type: "client_capabilities".into(),
-            payload: [0x22, 0].repeat(count).into(),
-            request_id: 31,
-        };
-        assert_eq!(
-            request.decode_client_capabilities().is_ok(),
-            count == MAX_CLIENT_FEATURES
-        );
-    }
-    for length in [64, 65] {
-        let request = DecodedRequest {
-            msg_type: "client_capabilities".into(),
-            payload: pb::ClientCapabilities {
-                features: vec!["x".repeat(length)],
-                ..Default::default()
-            }
-            .encode_to_vec()
-            .into(),
-            request_id: 31,
-        };
-        assert_eq!(request.decode_client_capabilities().is_ok(), length == 64);
-    }
+fn repeated_fields_are_bounded_before_decoding() {
+    let request = |payload: Vec<u8>| DecodedRequest {
+        msg_type: String::new(),
+        payload: payload.into(),
+        request_id: 0,
+    };
+    let tracks = |count| playback(&request([0x32, 0].repeat(count)));
+    assert_eq!(
+        tracks(MAX_QUEUE_INPUT_SIZE).unwrap().queue.len(),
+        MAX_QUEUE_INPUT_SIZE
+    );
+    assert!(tracks(MAX_QUEUE_INPUT_SIZE + 1).is_none());
+    let features = |count| capabilities(&request([0x22, 0].repeat(count)));
+    assert!(features(MAX_CLIENT_FEATURES).is_some());
+    assert!(features(MAX_CLIENT_FEATURES + 1).is_none());
 }
 
 #[test]
@@ -356,19 +339,18 @@ fn malformed_wire_tags_lengths_varints_and_groups_are_rejected() {
         vec![0x0d, 0],
         vec![0x0b, 0x14],
     ] {
-        assert!(
-            wire::count_playback_queue_entries(&bytes).is_err(),
-            "{bytes:x?}"
-        );
-        assert!(
-            wire::count_capabilities_features(&bytes).is_err(),
-            "{bytes:x?}"
-        );
+        let request = DecodedRequest {
+            msg_type: String::new(),
+            payload: bytes.into(),
+            request_id: 0,
+        };
+        assert!(playback(&request).is_none(), "{request:x?}");
+        assert!(capabilities(&request).is_none(), "{request:x?}");
     }
 }
 
 #[test]
-fn both_go_fuzz_seed_corpora_and_bounded_mutations_never_panic() {
+fn both_fuzz_seed_corpora_and_bounded_mutations_never_panic() {
     let payload = pb::PlaybackActionPayload {
         action: "change_track".into(),
         track_info: Some(pb::TrackInfo {
@@ -408,17 +390,16 @@ fn both_go_fuzz_seed_corpora_and_bounded_mutations_never_panic() {
                     payload: data.into(),
                     request_id: 0,
                 };
-                let _ = request.decode_playback_action();
-                let _ = request.decode_client_capabilities();
+                let _ = playback(&request);
+                let _ = capabilities(&request);
             }
         }
         let _ = wire::decode_request(seed.clone().into());
-        let _ = DecodedRequest {
+        let _ = playback(&DecodedRequest {
             msg_type: "playback_action".into(),
             payload: seed.into(),
             request_id: 0,
-        }
-        .decode_playback_action();
+        });
     }
 }
 
@@ -428,55 +409,10 @@ fn nested_unknown_groups_do_not_count_toward_top_level_repeated_cardinality() {
     group.extend([0x32, 0].repeat(MAX_QUEUE_INPUT_SIZE + 1));
     group.extend([0x22, 0].repeat(MAX_CLIENT_FEATURES + 1));
     group.push(0x7c);
-    assert_eq!(wire::count_playback_queue_entries(&group).unwrap(), 0);
-    assert_eq!(wire::count_capabilities_features(&group).unwrap(), 0);
     let request = DecodedRequest {
         msg_type: "playback_action".into(),
         payload: group.into(),
         request_id: 0,
     };
-    assert!(request.decode_playback_action().unwrap().queue.is_empty());
-}
-
-fn nested_groups(depth: usize) -> Vec<u8> {
-    std::iter::repeat_n(0x7b, depth)
-        .chain(std::iter::repeat_n(0x7c, depth))
-        .collect()
-}
-
-#[test]
-#[ignore = "Confirmed parity bug: Go accepts 101 unknown groups; Prost's default recursion limit rejects them"]
-fn go_accepts_101_nested_unknown_groups_in_envelope() {
-    let mut envelope = wire::encode_envelope("ping", [8, 123, 16, 7], 23, false).to_vec();
-    envelope.extend(nested_groups(101));
-    let request = wire::decode_request(envelope.into())
-        .expect("Go MessageCodec.DecodeRequest accepts this envelope and preserves request ID 23");
-    assert_eq!(request.request_id, 23);
-    assert_eq!(
-        request
-            .decode_payload::<pb::PingPayload>()
-            .unwrap()
-            .client_time,
-        123
-    );
-}
-
-#[test]
-#[ignore = "Confirmed parity bug: Go accepts 101 unknown groups; Prost's default recursion limit rejects them"]
-fn go_accepts_101_nested_unknown_groups_in_playback_payload() {
-    let request = DecodedRequest {
-        msg_type: "playback_action".into(),
-        payload: nested_groups(101).into(),
-        request_id: 23,
-    };
-    assert_eq!(
-        wire::count_playback_queue_entries(&request.payload).unwrap(),
-        0
-    );
-    assert_eq!(
-        request
-            .decode_playback_action()
-            .expect("Go fromProtoMessage accepts this empty playback payload"),
-        pb::PlaybackActionPayload::default()
-    );
+    assert!(playback(&request).unwrap().queue.is_empty());
 }

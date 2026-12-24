@@ -1,18 +1,15 @@
+pub mod client;
 pub mod config;
-pub mod migrate;
-pub mod model;
+pub mod http;
 pub mod policy;
+pub mod server;
+pub mod state;
 pub mod store;
 pub mod validation;
 pub mod wire;
 
-pub mod client;
-pub mod http;
-pub mod lifecycle;
-pub mod playback;
-pub mod rooms;
-pub mod server;
-
-mod websocket;
-
+mod lifecycle;
 mod persistence;
+mod playback;
+mod rooms;
+mod websocket;

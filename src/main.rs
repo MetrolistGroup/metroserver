@@ -1,17 +1,19 @@
-use metroserver::{config::Config, policy::load_ua_policy, server::Server, store::Store};
-use std::{error::Error, sync::Arc};
-use tokio::net::TcpListener;
+use metroserver::{config::Config, policy::UaPolicy, server::Server, store::Store};
+use std::{error::Error, io, sync::Arc};
+use tokio::{
+    net::TcpListener,
+    signal::unix::{SignalKind, signal},
+};
 
-async fn listeners(port: u16) -> std::io::Result<Vec<TcpListener>> {
-    let ipv6 = match TcpListener::bind(("::", port)).await {
-        Ok(listener) => listener,
-        Err(_) => return Ok(vec![TcpListener::bind(("0.0.0.0", port)).await?]),
+async fn listeners(port: u16) -> io::Result<Vec<TcpListener>> {
+    let Ok(ipv6) = TcpListener::bind(("::", port)).await else {
+        return Ok(vec![TcpListener::bind(("0.0.0.0", port)).await?]);
     };
     let port = ipv6.local_addr()?.port();
     // Bind IPv4 separately when the system's IPv6 listener is not dual stack.
     match TcpListener::bind(("0.0.0.0", port)).await {
         Ok(ipv4) => Ok(vec![ipv6, ipv4]),
-        Err(failure) if failure.kind() == std::io::ErrorKind::AddrInUse => Ok(vec![ipv6]),
+        Err(failure) if failure.kind() == io::ErrorKind::AddrInUse => Ok(vec![ipv6]),
         Err(failure) => Err(failure),
     }
 }
@@ -25,55 +27,37 @@ async fn main() -> Result<(), Box<dyn Error>> {
         )
         .init();
     let config = Config::from_env()?;
-    let policy = load_ua_policy(&config.ua_policy_file)?;
+    let policy = UaPolicy::load(&config.ua_policy_file)?;
     let store = Arc::new(Store::open(&config.database_file)?);
-    let server = Server::new(config, store.clone(), policy);
+    let server = Server::new(config, store, policy);
     server.load_state().await?;
-    let listeners = listeners(server.config.port.parse()?).await?;
-    let mut interrupt = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())?;
-    let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
-    let mut reload = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup())?;
-    let workers = server.spawn_background();
-    let mut serving = tokio::task::JoinSet::new();
-    for listener in listeners {
+    let mut interrupt = signal(SignalKind::interrupt())?;
+    let mut terminate = signal(SignalKind::terminate())?;
+    let mut reload = signal(SignalKind::hangup())?;
+    for listener in listeners(server.config.port).await? {
         tracing::info!(address = %listener.local_addr()?, "Server listening");
-        serving.spawn(server.clone().serve(listener));
+        tokio::spawn(server.clone().serve(listener));
     }
-    let mut serving_error = None;
+    let workers = server.spawn_background();
     loop {
         tokio::select! {
             _ = interrupt.recv() => break,
             _ = terminate.recv() => break,
-            result = serving.join_next() => { if let Some(result) = result { match result { Err(failure) => serving_error = Some(failure.to_string()), Ok(Err(failure)) => serving_error = Some(failure.to_string()), Ok(Ok(())) => {} } } break; },
-            _ = reload.recv() => match load_ua_policy(&server.config.ua_policy_file) {
-                Ok(policy) => { *server.policy.write() = Arc::new(policy); tracing::info!("User-Agent policy reloaded"); },
+            _ = reload.recv() => match UaPolicy::load(&server.config.ua_policy_file) {
+                Ok(policy) => {
+                    *server.policy.write() = Arc::new(policy);
+                    tracing::info!("User-Agent policy reloaded");
+                }
                 Err(failure) => tracing::error!(%failure, "Failed to reload User-Agent policy"),
-            }
+            },
         }
     }
-    server.announce_restart();
-    server.stop_workers();
-    let drain_http = async {
-        while let Some(result) = serving.join_next().await {
-            if let Err(failure) = result {
-                tracing::error!(%failure, "HTTP worker failed");
-            }
-        }
-    };
-    tokio::join!(drain_http, server.drain_clients());
+    server.begin_shutdown();
+    server.drain_clients().await;
     for worker in workers {
-        let _ = worker.await;
+        worker.await?;
     }
-    let result = server.save_state().await;
-    if let Err(failure) = &result {
-        tracing::error!(%failure, "Final state save failed");
-    }
-    let close_result = tokio::task::spawn_blocking(move || store.close()).await?;
-    result?;
-    close_result?;
-    if let Some(failure) = serving_error {
-        return Err(failure.into());
-    }
+    server.save_state().await?;
     Ok(())
 }
 

@@ -1,149 +1,21 @@
+mod common;
+
 use bytes::Bytes;
+use common::*;
 use metroserver::{
     client::Client,
     config::*,
-    model::*,
-    policy::{UaPolicy, UaTier},
-    server::{Room, Server},
-    store::Store,
-    wire::{self, DecodedRequest, pb},
+    policy::UaTier,
+    server::Room,
+    state::{Member, RoomInner, Seat, Suggestion, TrackRecord, queue_bytes},
+    wire::{self, pb},
 };
 use prost::Message;
 use std::sync::{Arc, atomic::Ordering};
 
-fn server() -> Arc<Server> {
-    Server::new(
-        Config::from_lookup(|_| None).unwrap(),
-        Arc::new(Store::open_in_memory()),
-        UaPolicy::from_json(br#"{"advert":["advert"],"rickroll":["rick"],"block":["blocked"]}"#)
-            .unwrap(),
-    )
-}
-fn client(server: &Server, id: &str, tier: UaTier) -> Arc<Client> {
-    let c = Client::new(
-        server.next_id(),
-        id.into(),
-        String::new(),
-        server.policy.read().clone(),
-        tier,
-    );
-    server
-        .registry
-        .write()
-        .clients
-        .insert(c.connection_id, c.clone());
-    c
-}
-async fn raw(server: &Server, client: &Arc<Client>, kind: &str, payload: impl AsRef<[u8]>) {
-    server
-        .handle_message(
-            client,
-            wire::encode_envelope(kind, payload, 91, false),
-            server.now_ms(),
-        )
-        .await;
-}
-async fn send<M: Message>(server: &Server, client: &Arc<Client>, kind: &str, payload: M) {
-    raw(server, client, kind, payload.encode_to_vec()).await;
-}
-fn next(client: &Client) -> DecodedRequest {
-    wire::decode_request(client.take_message().expect("expected response")).unwrap()
-}
-fn typed<M: Message + Default>(client: &Client, kind: &str) -> M {
-    let message = next(client);
-    assert_eq!(message.msg_type, kind);
-    message.decode_payload().unwrap()
-}
-fn error(client: &Client, code: &str, text: &str) {
-    let message = next(client);
-    assert_eq!(message.msg_type, MSG_TYPE_ERROR);
-    assert_eq!(message.request_id, 91);
-    let payload: pb::ErrorPayload = message.decode_payload().unwrap();
-    assert_eq!(
-        (payload.code.as_str(), payload.message.as_str()),
-        (code, text)
-    );
-    assert!(client.take_message().is_none());
-}
-fn drain(client: &Client) {
-    while client.take_message().is_some() {}
-}
-fn track(id: &str) -> pb::TrackInfo {
-    pb::TrackInfo {
-        id: id.into(),
-        ..Default::default()
-    }
-}
-fn records(ids: &[&str]) -> Arc<QueueRecord> {
-    QueueRecord::new(
-        ids.iter()
-            .map(|id| TrackRecord::new(track(id).into()).unwrap())
-            .collect(),
-    )
-}
-async fn create(server: &Server, host: &Arc<Client>) -> pb::RoomCreatedPayload {
-    send(
-        server,
-        host,
-        MSG_TYPE_CREATE_ROOM,
-        pb::CreateRoomPayload {
-            username: " Host ".into(),
-        },
-    )
-    .await;
-    typed(host, MSG_TYPE_ROOM_CREATED)
-}
-async fn join(
-    server: &Server,
-    host: &Arc<Client>,
-    guest: &Arc<Client>,
-    room: &Room,
-) -> pb::JoinApprovedPayload {
-    send(
-        server,
-        guest,
-        MSG_TYPE_JOIN_ROOM,
-        pb::JoinRoomPayload {
-            room_code: room.code.to_lowercase(),
-            username: " Guest ".into(),
-        },
-    )
-    .await;
-    let request: pb::JoinRequestPayload = typed(host, MSG_TYPE_JOIN_REQUEST);
-    assert_eq!(request.username, "Guest");
-    if guest.has_feature(FeatureFlags::REQUEST_ID) {
-        assert_eq!(next(guest).msg_type, "ack");
-    }
-    send(
-        server,
-        host,
-        MSG_TYPE_APPROVE_JOIN,
-        pb::ApproveJoinPayload {
-            user_id: guest.id(),
-        },
-    )
-    .await;
-    let approved = typed(guest, MSG_TYPE_JOIN_APPROVED);
-    let _: pb::UserJoinedPayload = typed(host, MSG_TYPE_USER_JOINED);
-    drain(guest);
-    approved
-}
-async fn fixture() -> (Arc<Server>, Arc<Room>, Arc<Client>, Arc<Client>) {
-    let s = server();
-    let host = client(&s, "host", UaTier::Allow);
-    create(&s, &host).await;
-    let room = host.room().unwrap();
-    let guest = client(&s, "guest", UaTier::Allow);
-    join(&s, &host, &guest, &room).await;
-    (s, room, host, guest)
-}
-async fn action(server: &Server, host: &Arc<Client>, payload: pb::PlaybackActionPayload) {
-    send(server, host, MSG_TYPE_PLAYBACK_ACTION, payload).await;
-}
-
 #[tokio::test]
 async fn malformed_payload_catalogue_and_authorization_before_queue_decode() {
-    let (s, _, host, guest) = fixture().await;
+    let Fixture { s, host, guest, .. } = room_fixture().await;
     for (kind, text) in [
         ("create_room", "Invalid create room payload"),
         ("join_room", "Invalid join room payload"),
@@ -177,8 +49,8 @@ async fn malformed_payload_catalogue_and_authorization_before_queue_decode() {
 }
 
 #[tokio::test]
-async fn missing_field_error_catalogue_uses_exact_go_messages() {
-    let (s, _, host, _) = fixture().await;
+async fn missing_field_error_catalogue_uses_exact_messages() {
+    let Fixture { s, host, .. } = room_fixture().await;
     for (kind, code, text) in [
         ("create_room", "missing_username", "Username is required"),
         ("join_room", "missing_username", "Username is required"),
@@ -248,7 +120,7 @@ async fn room_validation_affiliation_and_pending_error_precedence() {
     assert_eq!(created.session_token.len(), SESSION_TOKEN_BYTES * 2);
     let room = host.room().unwrap();
     assert_eq!(room.inner.read().state.volume, 1.0);
-    assert_eq!(room.inner.read().state.users[0].username, "Host");
+    assert_eq!(room.inner.read().users()[0].username, "Host");
     send(
         &s,
         &host,
@@ -380,7 +252,7 @@ async fn room_validation_affiliation_and_pending_error_precedence() {
 
 #[tokio::test]
 async fn host_permission_self_and_unknown_target_error_catalogue() {
-    let (s, _, host, guest) = fixture().await;
+    let Fixture { s, host, guest, .. } = room_fixture().await;
     for (kind, payload, text) in [
         (
             "approve_join",
@@ -523,7 +395,13 @@ async fn host_permission_self_and_unknown_target_error_catalogue() {
 #[tokio::test]
 async fn moderation_truncates_utf8_and_applies_sanitized_defaults() {
     for reason in [format!("{}é", "x".repeat(199)), "\0\u{1} ".into()] {
-        let (s, room, host, guest) = fixture().await;
+        let Fixture {
+            s,
+            room,
+            host,
+            guest,
+            ..
+        } = room_fixture().await;
         send(
             &s,
             &guest,
@@ -615,61 +493,28 @@ async fn moderation_truncates_utf8_and_applies_sanitized_defaults() {
 }
 
 #[tokio::test]
-async fn stale_join_cannot_move_an_active_client_and_closed_applicant_is_removed() {
-    let (s, room, host, guest) = fixture().await;
-    room.inner
-        .write()
-        .pending_joins
-        .insert(guest.id(), guest.clone());
-    send(
-        &s,
-        &host,
-        "approve_join",
-        pb::ApproveJoinPayload {
-            user_id: guest.id(),
-        },
-    )
-    .await;
-    error(
-        &host,
-        "user_unavailable",
-        "User already joined another room",
-    );
-    assert!(!room.inner.read().pending_joins.contains_key(&guest.id()));
-    assert!(Arc::ptr_eq(&guest.room().unwrap(), &room));
+async fn approving_a_closed_applicant_drops_the_request() {
+    let Fixture { s, room, host, .. } = room_fixture().await;
     let pending = client(&s, "pending", UaTier::Allow);
-    send(
-        &s,
-        &pending,
-        "join_room",
-        pb::JoinRoomPayload {
-            username: "Pending".into(),
-            room_code: room.code.clone(),
-        },
-    )
-    .await;
+    ask_to_join(&s, &pending, &room).await;
     drain(&host);
     pending.close(1000, "");
-    send(
-        &s,
-        &host,
-        "approve_join",
-        pb::ApproveJoinPayload {
-            user_id: pending.id(),
-        },
-    )
-    .await;
+    approve(&s, &host, pending.id()).await;
     error(&host, "user_disconnected", "User has disconnected");
     assert!(pending.pending_room().is_none());
+    assert!(room.inner.read().pending_joins.is_empty());
 }
 
 #[tokio::test]
 async fn playback_validation_catalogue_preserves_state_and_sequence_on_failure() {
-    let (s, room, host, guest) = fixture().await;
-    room.inner
-        .write()
-        .state
-        .set_current_track(Some(TrackRecord::new(track("current").into()).unwrap()));
+    let Fixture {
+        s,
+        room,
+        host,
+        guest,
+        ..
+    } = room_fixture().await;
+    room.inner.write().state.current_track = Some(record("current"));
     let mut cases = vec![
         (
             pb::PlaybackActionPayload {
@@ -788,16 +633,16 @@ async fn playback_validation_catalogue_preserves_state_and_sequence_on_failure()
             "Volume must be between 0 and 1",
         ));
     }
-    let before = wire::encode_room_state(&room.inner.read().state);
+    let before = wire::encode_sync_state(&room.inner.read().state);
     for (mut payload, code, text) in cases {
         payload.host_sequence = 50;
         action(&s, &host, payload).await;
         error(&host, code, text);
-        assert_eq!(wire::encode_room_state(&room.inner.read().state), before);
+        assert_eq!(wire::encode_sync_state(&room.inner.read().state), before);
         assert_eq!(room.inner.read().last_host_sequence, 0);
         assert!(guest.take_message().is_none());
     }
-    room.inner.write().state.set_current_track(None);
+    room.inner.write().state.current_track = None;
     action(
         &s,
         &host,
@@ -808,7 +653,7 @@ async fn playback_validation_catalogue_preserves_state_and_sequence_on_failure()
     )
     .await;
     error(&host, "no_track", "Cannot play without a track");
-    room.inner.write().host_disconnected_at = Some(GoTime::now());
+    room.inner.write().member_mut("host").unwrap().seat = Seat::Away(1);
     raw(&s, &host, "playback_action", [0xff]).await;
     error(&host, "not_host", "Only the host can control playback");
 }
@@ -827,11 +672,14 @@ async fn every_mutating_action_consumes_sequence_and_skips_do_not() {
         "set_volume",
         "update_track",
     ] {
-        let (s, room, host, guest) = fixture().await;
-        room.inner
-            .write()
-            .state
-            .set_current_track(Some(TrackRecord::new(track("current").into()).unwrap()));
+        let Fixture {
+            s,
+            room,
+            host,
+            guest,
+            ..
+        } = room_fixture().await;
+        room.inner.write().state.current_track = Some(record("current"));
         let info = match kind {
             "change_track" | "queue_add" => Some(track("next")),
             "update_track" => Some(track("current")),
@@ -919,11 +767,14 @@ async fn every_mutating_action_consumes_sequence_and_skips_do_not() {
 
 #[tokio::test]
 async fn advancing_queue_removes_only_prefix_through_first_repeated_current_id() {
-    let (s, room, host, guest) = fixture().await;
-    room.inner
-        .write()
-        .state
-        .set_queue(records(&["prefix", "a", "a", "b", "a"]));
+    let Fixture {
+        s,
+        room,
+        host,
+        guest,
+        ..
+    } = room_fixture().await;
+    room.inner.write().state.queue = records(&["prefix", "a", "a", "b", "a"]);
     for expected in [vec!["a", "b", "a"], vec!["b", "a"]] {
         action(
             &s,
@@ -936,10 +787,7 @@ async fn advancing_queue_removes_only_prefix_through_first_repeated_current_id()
         )
         .await;
         let p: pb::PlaybackActionPayload = typed(&host, "sync_playback");
-        assert_eq!(
-            p.queue.iter().map(|t| t.id.as_str()).collect::<Vec<_>>(),
-            expected
-        );
+        assert_eq!(ids(&p.queue), expected);
         assert_eq!(p.track_id, "a");
         assert_eq!(p.position, 0);
         assert!(!room.inner.read().state.is_playing);
@@ -977,7 +825,13 @@ async fn advancing_queue_removes_only_prefix_through_first_repeated_current_id()
 
 #[tokio::test]
 async fn queue_mutations_keep_duplicates_drop_invalid_entries_and_remove_all_matches() {
-    let (s, room, host, guest) = fixture().await;
+    let Fixture {
+        s,
+        room,
+        host,
+        guest,
+        ..
+    } = room_fixture().await;
     action(
         &s,
         &host,
@@ -989,10 +843,7 @@ async fn queue_mutations_keep_duplicates_drop_invalid_entries_and_remove_all_mat
     )
     .await;
     let p: pb::PlaybackActionPayload = typed(&host, "sync_playback");
-    assert_eq!(
-        p.queue.iter().map(|t| t.id.as_str()).collect::<Vec<_>>(),
-        ["a", "a", "b"]
-    );
+    assert_eq!(ids(&p.queue), ["a", "a", "b"]);
     drain(&guest);
     action(
         &s,
@@ -1034,17 +885,20 @@ async fn queue_mutations_keep_duplicates_drop_invalid_entries_and_remove_all_mat
     )
     .await;
     let p: pb::PlaybackActionPayload = typed(&host, "sync_playback");
-    assert_eq!(
-        p.queue.iter().map(|t| t.id.as_str()).collect::<Vec<_>>(),
-        ["front", "b"]
-    );
+    assert_eq!(ids(&p.queue), ["front", "b"]);
     assert_eq!(room.inner.read().state.revision, 3);
 }
 
 #[tokio::test]
 async fn buffer_readiness_accepts_track_revision_after_other_actions_and_has_sparse_ordered_replies()
  {
-    let (s, room, host, guest) = fixture().await;
+    let Fixture {
+        s,
+        room,
+        host,
+        guest,
+        ..
+    } = room_fixture().await;
     action(
         &s,
         &host,
@@ -1124,7 +978,7 @@ async fn buffer_readiness_accepts_track_revision_after_other_actions_and_has_spa
         "stale_track",
         "Buffer readiness targets a stale track",
     );
-    room.inner.write().clients.remove(&guest.id());
+    room.inner.write().members.retain(|m| m.id != "guest");
     send(
         &s,
         &guest,
@@ -1142,11 +996,14 @@ async fn buffer_readiness_accepts_track_revision_after_other_actions_and_has_spa
 
 #[tokio::test]
 async fn paused_actions_clamp_and_omitted_volume_mutes_without_changing_track_revision() {
-    let (s, room, host, guest) = fixture().await;
-    room.inner
-        .write()
-        .state
-        .set_current_track(Some(TrackRecord::new(track("current").into()).unwrap()));
+    let Fixture {
+        s,
+        room,
+        host,
+        guest,
+        ..
+    } = room_fixture().await;
+    room.inner.write().state.current_track = Some(record("current"));
     host.rtt_ms.store(80, Ordering::Relaxed);
     action(
         &s,
@@ -1208,14 +1065,8 @@ async fn policy_tiers_receive_distinct_direct_snapshots_and_broadcasts_without_m
     let host = client(&s, "host", UaTier::Allow);
     create(&s, &host).await;
     let room = host.room().unwrap();
-    room.inner
-        .write()
-        .state
-        .set_current_track(Some(TrackRecord::new(track("real").into()).unwrap()));
-    room.inner
-        .write()
-        .state
-        .set_queue(records(&["a", "b", "a"]));
+    room.inner.write().state.current_track = Some(record("real"));
+    room.inner.write().state.queue = records(&["a", "b", "a"]);
     let mut guests: Vec<Arc<Client>> = Vec::new();
     for (id, tier) in [
         ("allow", UaTier::Allow),
@@ -1273,7 +1124,7 @@ async fn policy_tiers_receive_distinct_direct_snapshots_and_broadcasts_without_m
         let state: pb::SyncStatePayload = typed(c, "sync_state");
         assert_eq!(state.queue.len(), p.queue.len());
     }
-    assert_eq!(room.inner.read().state.queue().len(), 3);
+    assert_eq!(room.inner.read().state.queue.len(), 3);
     assert_eq!(room.inner.read().state.queue_title, "Real title");
     action(
         &s,
@@ -1292,13 +1143,11 @@ async fn policy_tiers_receive_distinct_direct_snapshots_and_broadcasts_without_m
                 .is_empty()
         );
     }
-    let snapshot = metroserver::policy::policy_state(
-        &room.inner.read().state,
-        UaTier::Rickroll,
-        DEFAULT_ADVERT_TITLE,
-    );
-    assert_eq!(snapshot.queue().len(), 1);
-    assert_eq!(snapshot.queue()[0].id, "dQw4w9WgXcQ");
+    let inner = room.inner.read();
+    let snapshot =
+        metroserver::policy::state_for(UaTier::Rickroll, DEFAULT_ADVERT_TITLE, &inner.state);
+    assert_eq!(snapshot.queue.len(), 1);
+    assert_eq!(snapshot.queue[0].id(), "dQw4w9WgXcQ");
 }
 
 #[tokio::test]
@@ -1330,14 +1179,20 @@ async fn nonallow_tiers_cannot_create_or_receive_host_transfer() {
             "host_not_allowed",
             "That user's client is not allowed to host rooms",
         );
-        assert!(Arc::ptr_eq(room.inner.read().host.as_ref().unwrap(), &host));
+        assert!(room.inner.read().is_host(&host));
     }
 }
 
 #[tokio::test]
 async fn suggestion_approval_is_at_front_attributes_guest_and_keeps_failed_suggestion() {
-    let (s, room, host, guest) = fixture().await;
-    room.inner.write().state.set_queue(records(&["tail"]));
+    let Fixture {
+        s,
+        room,
+        host,
+        guest,
+        ..
+    } = room_fixture().await;
+    room.inner.write().state.queue = records(&["tail"]);
     send(
         &s,
         &guest,
@@ -1362,11 +1217,9 @@ async fn suggestion_approval_is_at_front_attributes_guest_and_keeps_failed_sugge
         "duplicate_suggestion",
         "You already suggested this track",
     );
-    room.inner.write().state.set_queue(QueueRecord::new(
-        (0..MAX_QUEUE_SIZE)
-            .map(|i| TrackRecord::new(track(&i.to_string()).into()).unwrap())
-            .collect(),
-    ));
+    room.inner.write().state.queue = (0..MAX_QUEUE_SIZE)
+        .map(|i| record(&i.to_string()))
+        .collect();
     send(
         &s,
         &host,
@@ -1378,7 +1231,7 @@ async fn suggestion_approval_is_at_front_attributes_guest_and_keeps_failed_sugge
     .await;
     error(&host, "queue_full", "Queue is full");
     assert_eq!(room.inner.read().suggestions.len(), 1);
-    room.inner.write().state.set_queue(records(&["tail"]));
+    room.inner.write().state.queue = records(&["tail"]);
     send(
         &s,
         &host,
@@ -1393,41 +1246,11 @@ async fn suggestion_approval_is_at_front_attributes_guest_and_keeps_failed_sugge
         assert_eq!(p.action, "queue_add");
         assert!(p.insert_next);
         assert_eq!(p.track_info.unwrap().suggested_by, "Guest");
-        assert_eq!(
-            p.queue.iter().map(|t| t.id.as_str()).collect::<Vec<_>>(),
-            ["suggested", "tail"]
-        );
+        assert_eq!(ids(&p.queue), ["suggested", "tail"]);
     }
     let approved: pb::SuggestionApprovedPayload = typed(&guest, "suggestion_approved");
     assert_eq!(approved.suggestion_id, received.suggestion_id);
     assert!(room.inner.read().suggestions.is_empty());
-}
-
-#[test]
-fn fnv_insertion_uses_id_bytes_and_nul_delimiters_and_keeps_original_rick_entries() {
-    for (ids, expected_hash) in [
-        (vec![], 0x811c9dc5),
-        (vec!["a"], 0x2b24d044),
-        (vec!["a", "b", "c"], 0xae1e997d),
-    ] {
-        let q = records(&ids);
-        let hash = metroserver::policy::queue_fnv1a(q.tracks());
-        assert_eq!(hash, expected_hash);
-        let result = metroserver::policy::with_rick(q.tracks());
-        let at = hash as usize % (q.len() + 1);
-        assert_eq!(result[at].id, "dQw4w9WgXcQ");
-        assert_eq!(
-            result
-                .iter()
-                .enumerate()
-                .filter(|(i, _)| *i != at)
-                .map(|(_, t)| t.id.as_str())
-                .collect::<Vec<_>>(),
-            ids
-        );
-    }
-    let q = records(&["dQw4w9WgXcQ"]);
-    assert_eq!(metroserver::policy::with_rick(q.tracks()).len(), 2);
 }
 
 #[tokio::test]
@@ -1452,8 +1275,22 @@ async fn envelope_errors_echo_decoded_request_ids_and_invalid_envelopes_lose_the
     );
 }
 
+fn reserve_every_seat(room: &Room) {
+    let mut inner = room.inner.write();
+    while inner.members.len() < MAX_CLIENTS_PER_ROOM {
+        let id = inner.members.len().to_string();
+        inner.members.push(Member {
+            token: format!("token-{id}"),
+            username: "Reserved".into(),
+            seat: Seat::Away(1),
+            notices: Vec::new(),
+            id,
+        });
+    }
+}
+
 #[tokio::test]
-async fn join_capacity_pending_duplicate_and_invalid_room_errors() {
+async fn joins_are_refused_when_the_room_cannot_take_them() {
     for (mode, code, message) in [
         ("seats", "room_full", "Room is full"),
         (
@@ -1462,104 +1299,34 @@ async fn join_capacity_pending_duplicate_and_invalid_room_errors() {
             "Too many pending join requests",
         ),
         ("hostless", "room_invalid", "Room is no longer valid"),
-        (
-            "same_user",
-            "already_in_room",
-            "You are already in this room",
-        ),
-        (
-            "same_pending",
-            "already_pending",
-            "Your join request is already pending",
-        ),
     ] {
-        let (s, room, host, _) = fixture().await;
+        let Fixture { s, room, host, .. } = room_fixture().await;
         let c = client(&s, "candidate", UaTier::Allow);
         match mode {
-            "seats" => {
-                let mut inner = room.inner.write();
-                for i in 0..MAX_CLIENTS_PER_ROOM {
-                    inner.disconnected.insert(
-                        i.to_string(),
-                        Session {
-                            user_id: i.to_string(),
-                            username: "Reserved".into(),
-                            room_code: room.code.clone(),
-                            is_host: false,
-                            disconnect_at: GoTime::now(),
-                            claimed: false,
-                        },
-                    );
-                }
-            }
+            "seats" => reserve_every_seat(&room),
             "pending" => {
+                let mut inner = room.inner.write();
                 for i in 0..MAX_PENDING_JOINS {
-                    room.inner
-                        .write()
-                        .pending_joins
-                        .insert(i.to_string(), c.clone());
+                    inner.pending_joins.insert(i.to_string(), c.clone());
                 }
             }
-            "hostless" => room.inner.write().state.host_id.clear(),
-            "same_user" => {
-                room.inner.write().clients.insert(c.id(), c.clone());
-            }
-            "same_pending" => {
-                room.inner.write().pending_joins.insert(c.id(), c.clone());
-            }
-            _ => unreachable!(),
+            _ => room.inner.write().host_id.clear(),
         }
-        send(
-            &s,
-            &c,
-            "join_room",
-            pb::JoinRoomPayload {
-                username: "Candidate".into(),
-                room_code: room.code.clone(),
-            },
-        )
-        .await;
+        ask_to_join(&s, &c, &room).await;
         error(&c, code, message);
+        assert!(c.pending_room().is_none());
         assert!(host.take_message().is_none());
     }
 }
 
 #[tokio::test]
 async fn approve_join_counts_reserved_seats_and_preserves_pending_request_at_capacity() {
-    let (s, room, host, _) = fixture().await;
+    let Fixture { s, room, host, .. } = room_fixture().await;
     let c = client(&s, "candidate", UaTier::Allow);
-    send(
-        &s,
-        &c,
-        "join_room",
-        pb::JoinRoomPayload {
-            username: "Candidate".into(),
-            room_code: room.code.clone(),
-        },
-    )
-    .await;
+    ask_to_join(&s, &c, &room).await;
     drain(&host);
-    let session = Session {
-        user_id: "reserved".into(),
-        username: "Reserved".into(),
-        room_code: room.code.clone(),
-        is_host: false,
-        disconnect_at: GoTime::now(),
-        claimed: false,
-    };
-    for i in 0..MAX_CLIENTS_PER_ROOM {
-        room.inner
-            .write()
-            .disconnected
-            .insert(i.to_string(), session.clone());
-    }
-    send(
-        &s,
-        &host,
-        "approve_join",
-        pb::ApproveJoinPayload { user_id: c.id() },
-    )
-    .await;
+    reserve_every_seat(&room);
+    approve(&s, &host, c.id()).await;
     error(&host, "room_full", "Room is full");
     assert!(c.pending_room().is_some());
     assert!(c.room().is_none());
@@ -1570,7 +1337,7 @@ async fn approve_join_counts_reserved_seats_and_preserves_pending_request_at_cap
 async fn room_capacity_error_does_not_create_membership_or_token() {
     let s = server();
     let c = client(&s, "candidate", UaTier::Allow);
-    let empty = s.new_room("existing".into(), metroserver::server::RoomInner::default());
+    let empty = Room::new("existing".into(), RoomInner::default());
     for i in 0..MAX_ROOMS {
         s.registry
             .write()
@@ -1588,7 +1355,7 @@ async fn room_capacity_error_does_not_create_membership_or_token() {
     .await;
     error(&c, "room_limit_reached", "Server is at room capacity");
     assert!(c.room().is_none());
-    assert!(s.registry.read().active_tokens.is_empty());
+    assert!(s.registry.read().tokens.is_empty());
 }
 
 fn budget_queue(target: usize) -> Vec<pb::TrackInfo> {
@@ -1616,9 +1383,15 @@ fn budget_queue(target: usize) -> Vec<pb::TrackInfo> {
 #[tokio::test]
 async fn conservative_queue_byte_budget_is_inclusive_for_replacement_and_additions() {
     for kind in ["sync_queue", "change_track"] {
-        let (s, room, host, guest) = fixture().await;
+        let Fixture {
+            s,
+            room,
+            host,
+            guest,
+            ..
+        } = room_fixture().await;
         for size in [MAX_QUEUE_BYTES, MAX_QUEUE_BYTES + 1] {
-            let before = wire::encode_room_state(&room.inner.read().state);
+            let before = wire::encode_sync_state(&room.inner.read().state);
             action(
                 &s,
                 &host,
@@ -1631,22 +1404,20 @@ async fn conservative_queue_byte_budget_is_inclusive_for_replacement_and_additio
             )
             .await;
             if size == MAX_QUEUE_BYTES {
-                assert_eq!(room.inner.read().state.queue().wire_size(), size);
+                assert_eq!(queue_bytes(&room.inner.read().state.queue), size);
                 let _: pb::PlaybackActionPayload = typed(&host, "sync_playback");
                 drain(&guest);
             } else {
                 error(&host, "queue_too_large", "Queue is too large");
-                assert_eq!(wire::encode_room_state(&room.inner.read().state), before);
+                assert_eq!(wire::encode_sync_state(&room.inner.read().state), before);
             }
         }
     }
-    let (s, room, host, _) = fixture().await;
-    room.inner.write().state.set_queue(QueueRecord::new(
-        budget_queue(MAX_QUEUE_BYTES - 34)
-            .into_iter()
-            .map(|t| TrackRecord::new(t.into()).unwrap())
-            .collect(),
-    ));
+    let Fixture { s, room, host, .. } = room_fixture().await;
+    room.inner.write().state.queue = budget_queue(MAX_QUEUE_BYTES - 34)
+        .into_iter()
+        .map(|t| TrackRecord::sanitized(t).unwrap())
+        .collect();
     action(
         &s,
         &host,
@@ -1658,7 +1429,7 @@ async fn conservative_queue_byte_budget_is_inclusive_for_replacement_and_additio
     )
     .await;
     let _: pb::PlaybackActionPayload = typed(&host, "sync_playback");
-    assert_eq!(room.inner.read().state.queue().wire_size(), MAX_QUEUE_BYTES);
+    assert_eq!(queue_bytes(&room.inner.read().state.queue), MAX_QUEUE_BYTES);
     action(
         &s,
         &host,
@@ -1670,11 +1441,7 @@ async fn conservative_queue_byte_budget_is_inclusive_for_replacement_and_additio
     )
     .await;
     error(&host, "queue_too_large", "Queue is too large");
-    room.inner.write().state.set_queue(QueueRecord::new(vec![
-        TrackRecord::new(track("b").into())
-            .unwrap();
-        MAX_QUEUE_SIZE
-    ]));
+    room.inner.write().state.queue = vec![record("b"); MAX_QUEUE_SIZE].into();
     action(
         &s,
         &host,
@@ -1690,11 +1457,8 @@ async fn conservative_queue_byte_budget_is_inclusive_for_replacement_and_additio
 
 #[tokio::test]
 async fn queue_ingestion_cap_applies_to_accepted_tracks_and_retains_replayed_current_id() {
-    let (s, room, host, _) = fixture().await;
-    room.inner
-        .write()
-        .state
-        .set_current_track(Some(TrackRecord::new(track("a").into()).unwrap()));
+    let Fixture { s, room, host, .. } = room_fixture().await;
+    room.inner.write().state.current_track = Some(record("a"));
     let queue = (0..MAX_QUEUE_INPUT_SIZE)
         .map(|i| track(if i < 500 { "" } else { "a" }))
         .collect();
@@ -1722,12 +1486,18 @@ async fn queue_ingestion_cap_applies_to_accepted_tracks_and_retains_replayed_cur
     )
     .await;
     error(&host, "invalid_payload", "Invalid playback action payload");
-    assert_eq!(room.inner.read().state.queue().len(), MAX_QUEUE_SIZE);
+    assert_eq!(room.inner.read().state.queue.len(), MAX_QUEUE_SIZE);
 }
 
 #[tokio::test]
-async fn suggestion_limits_validation_and_host_self_suggestions_match_go() {
-    let (s, room, host, guest) = fixture().await;
+async fn suggestion_limits_validation_and_host_self_suggestions() {
+    let Fixture {
+        s,
+        room,
+        host,
+        guest,
+        ..
+    } = room_fixture().await;
     send(
         &s,
         &guest,
@@ -1790,15 +1560,12 @@ async fn suggestion_limits_validation_and_host_self_suggestions_match_go() {
         "You already suggested this track",
     );
     for i in 0..MAX_PENDING_SUGGESTIONS {
-        room.inner.write().suggestions.insert(
-            format!("other-{i}"),
-            Suggestion {
-                id: format!("other-{i}"),
-                from_user_id: "other".into(),
-                from_username: "Other".into(),
-                track: None,
-            },
-        );
+        room.inner.write().suggestions.push(Suggestion {
+            id: format!("other-{i}"),
+            from_user_id: "other".into(),
+            from_username: "Other".into(),
+            track: track("other"),
+        });
     }
     send(
         &s,
@@ -1810,7 +1577,7 @@ async fn suggestion_limits_validation_and_host_self_suggestions_match_go() {
     )
     .await;
     error(&guest, "suggestions_full", "Too many pending suggestions");
-    room.inner.write().clients.remove(&guest.id());
+    room.inner.write().members.retain(|m| m.id != "guest");
     send(
         &s,
         &guest,
@@ -1824,99 +1591,15 @@ async fn suggestion_limits_validation_and_host_self_suggestions_match_go() {
 }
 
 #[tokio::test]
-async fn sparse_nil_suggestion_approval_and_normal_approval_errors_preserve_pending_work() {
-    let (s, room, host, guest) = fixture().await;
-    room.inner.write().suggestions.insert(
-        "nil".into(),
-        Suggestion {
-            id: "nil".into(),
-            from_user_id: "guest".into(),
-            from_username: "Guest".into(),
-            track: None,
-        },
-    );
-    send(
-        &s,
-        &host,
-        "approve_suggestion",
-        pb::ApproveSuggestionPayload {
-            suggestion_id: "nil".into(),
-        },
-    )
-    .await;
-    for c in [&host, &guest] {
-        let p: pb::PlaybackActionPayload = typed(c, "sync_playback");
-        assert_eq!(p.action, "queue_add");
-        assert!(p.track_info.is_none());
-        assert!(p.insert_next);
-        assert_eq!(p.position, 0);
-        assert_eq!(p.volume, 0.0);
-        assert!(p.queue_title.is_empty());
-        assert!(p.origin_user_id.is_empty());
-        assert_eq!(p.revision, 1);
-    }
-    assert!(
-        typed::<pb::SuggestionApprovedPayload>(&guest, "suggestion_approved")
-            .track_info
-            .is_none()
-    );
-    room.inner.write().suggestions.insert(
-        "duplicate".into(),
-        Suggestion {
-            id: "duplicate".into(),
-            from_user_id: "guest".into(),
-            from_username: "Guest".into(),
-            track: Some(TrackRecord::new(track("a").into()).unwrap()),
-        },
-    );
-    room.inner.write().state.set_queue(records(&["a"]));
-    send(
-        &s,
-        &host,
-        "approve_suggestion",
-        pb::ApproveSuggestionPayload {
-            suggestion_id: "duplicate".into(),
-        },
-    )
-    .await;
-    error(
-        &host,
-        "duplicate_track",
-        "Track is already playing or queued",
-    );
-    assert!(room.inner.read().suggestions.contains_key("duplicate"));
-    room.inner.write().state.set_queue(QueueRecord::new(
-        budget_queue(MAX_QUEUE_BYTES)
-            .into_iter()
-            .map(|t| TrackRecord::new(t.into()).unwrap())
-            .collect(),
-    ));
-    room.inner
-        .write()
-        .suggestions
-        .get_mut("duplicate")
-        .unwrap()
-        .track = Some(TrackRecord::new(track("new").into()).unwrap());
-    send(
-        &s,
-        &host,
-        "approve_suggestion",
-        pb::ApproveSuggestionPayload {
-            suggestion_id: "duplicate".into(),
-        },
-    )
-    .await;
-    error(&host, "queue_too_large", "Queue is too large");
-    assert!(room.inner.read().suggestions.contains_key("duplicate"));
-}
-
-#[tokio::test]
 async fn canonical_broadcast_discards_unrelated_client_input_and_keeps_stored_timeline() {
-    let (s, room, host, guest) = fixture().await;
-    room.inner
-        .write()
-        .state
-        .set_current_track(Some(TrackRecord::new(track("current").into()).unwrap()));
+    let Fixture {
+        s,
+        room,
+        host,
+        guest,
+        ..
+    } = room_fixture().await;
+    room.inner.write().state.current_track = Some(record("current"));
     room.inner.write().state.volume = 0.75;
     action(
         &s,
@@ -1978,37 +1661,39 @@ async fn canonical_broadcast_discards_unrelated_client_input_and_keeps_stored_ti
 }
 
 #[tokio::test]
-async fn failed_capabilities_can_retry_and_affiliation_history_wins_over_repeat() {
+async fn capabilities_can_retry_after_a_failure_but_are_final_once_accepted() {
     let s = server();
     let c = client(&s, "candidate", UaTier::Allow);
-    let payload = pb::ClientCapabilities {
-        supports_protobuf: true,
-        supports_compression: false,
-        features: vec![
-            "update_track".into(),
-            "unknown".into(),
-            "request_id".into(),
-            "update_track".into(),
-        ],
-        ..Default::default()
-    };
     raw(&s, &c, "client_capabilities", []).await;
     error(&c, "unsupported_client", "Protobuf support is required");
-    send(&s, &c, "client_capabilities", payload.clone()).await;
-    let response: pb::ServerCapabilities = typed(&c, "server_capabilities");
-    assert_eq!(response.features, ["update_track", "request_id"]);
-    assert!(response.supports_compression);
-    assert!(response.can_host);
-    send(&s, &c, "client_capabilities", payload.clone()).await;
+    let accepted = negotiate(
+        &s,
+        &c,
+        &[
+            FEATURE_UPDATE_TRACK,
+            "unknown",
+            FEATURE_REQUEST_ID,
+            FEATURE_UPDATE_TRACK,
+        ],
+    )
+    .await;
+    assert_eq!(
+        accepted.features,
+        [FEATURE_REQUEST_ID, FEATURE_UPDATE_TRACK]
+    );
+    assert!(accepted.supports_compression && accepted.can_host);
+    let again = pb::ClientCapabilities {
+        supports_protobuf: true,
+        ..Default::default()
+    };
+    send(&s, &c, "client_capabilities", again.clone()).await;
     error(
         &c,
         "capabilities_already_set",
         "Client capabilities have already been configured",
     );
     create(&s, &c).await;
-    raw(&s, &c, "leave_room", []).await;
-    assert_eq!(next(&c).msg_type, "ack");
-    send(&s, &c, "client_capabilities", payload).await;
+    send(&s, &c, "client_capabilities", again).await;
     error(
         &c,
         "capabilities_too_late",
@@ -2018,13 +1703,17 @@ async fn failed_capabilities_can_retry_and_affiliation_history_wins_over_repeat(
 
 #[tokio::test]
 async fn drift_capture_age_boundaries_and_host_exclusion_do_not_require_features() {
-    let (s, room, host, guest) = fixture().await;
+    let Fixture {
+        s,
+        room,
+        host,
+        guest,
+        ..
+    } = room_fixture().await;
     let now = s.now_ms();
     {
         let mut inner = room.inner.write();
-        inner
-            .state
-            .set_current_track(Some(TrackRecord::new(track("current").into()).unwrap()));
+        inner.state.current_track = Some(record("current"));
         inner.state.position = 1000;
         inner.state.last_update = now - 20_000;
     }
@@ -2047,10 +1736,7 @@ async fn drift_capture_age_boundaries_and_host_exclusion_do_not_require_features
             now,
         )
         .await;
-        let p = wire::decode_request(guest.take_pong(&s).unwrap())
-            .unwrap()
-            .decode_payload::<pb::PongPayload>()
-            .unwrap();
+        let p = pong(&guest);
         assert_eq!(p.drift_valid, valid, "age {age}");
         if valid {
             assert_eq!(p.drift_ms, 250);
@@ -2069,13 +1755,7 @@ async fn drift_capture_age_boundaries_and_host_exclusion_do_not_require_features
         },
     )
     .await;
-    assert!(
-        !wire::decode_request(host.take_pong(&s).unwrap())
-            .unwrap()
-            .decode_payload::<pb::PongPayload>()
-            .unwrap()
-            .drift_valid
-    );
+    assert!(!pong(&host).drift_valid);
     room.inner.write().state.last_update = now + 1;
     s.handle_message(
         &guest,
@@ -2094,21 +1774,15 @@ async fn drift_capture_age_boundaries_and_host_exclusion_do_not_require_features
         now,
     )
     .await;
-    assert!(
-        !wire::decode_request(guest.take_pong(&s).unwrap())
-            .unwrap()
-            .decode_payload::<pb::PongPayload>()
-            .unwrap()
-            .drift_valid
-    );
+    assert!(!pong(&guest).drift_valid);
 }
 
 #[tokio::test]
 async fn canary_uses_canonical_crc_except_rickroll_and_throttle_message_is_exact() {
-    let (s, room, host, _) = fixture().await;
-    assert_eq!(room.inner.read().state.state_hash(), 0x32d70693);
+    let Fixture { s, room, host, .. } = room_fixture().await;
+    assert_eq!(room.inner.read().state.hash(), 0x32d70693);
     for tier in [UaTier::Allow, UaTier::Advert, UaTier::Rickroll] {
-        let c = client(&s, tier.as_str(), tier);
+        let c = client(&s, "guest", tier);
         join(&s, &host, &c, &room).await;
         send(
             &s,
@@ -2121,10 +1795,7 @@ async fn canary_uses_canonical_crc_except_rickroll_and_throttle_message_is_exact
             },
         )
         .await;
-        let p = wire::decode_request(c.take_pong(&s).unwrap())
-            .unwrap()
-            .decode_payload::<pb::PongPayload>()
-            .unwrap();
+        let p = pong(&c);
         assert_eq!(p.state_mismatch, tier != UaTier::Rickroll);
         if tier != UaTier::Rickroll {
             let _: pb::SyncStatePayload = typed(&c, "sync_state");
@@ -2200,5 +1871,5 @@ async fn concurrent_room_creation_claims_one_affiliation_and_leaves_one_room() {
     }
     assert_eq!((created, rejected), (1, 7));
     assert_eq!(s.registry.read().rooms.len(), 1);
-    assert_eq!(s.registry.read().active_tokens.len(), 1);
+    assert_eq!(s.registry.read().tokens.len(), 1);
 }

@@ -1,87 +1,84 @@
 use crate::{
     config::*,
-    model::FeatureFlags,
     policy::{UaPolicy, UaTier},
-    server::{Room, Server},
+    server::{AppResult, Room, error},
     wire::{self, pb},
 };
 use bytes::Bytes;
-use futures_util::{SinkExt, StreamExt};
-use parking_lot::{Mutex, RwLock};
+use parking_lot::Mutex;
+use prost::Message;
 use std::{
     collections::VecDeque,
+    fmt,
+    net::IpAddr,
     sync::{
-        Arc, Weak,
-        atomic::{AtomicBool, AtomicI64, AtomicU16, Ordering},
+        Arc, OnceLock, Weak,
+        atomic::{AtomicI64, Ordering},
     },
     time::Instant,
 };
-use tokio::{
-    io::{AsyncRead, AsyncWrite},
-    sync::Notify,
-    time::{Instant as TokioInstant, timeout, timeout_at},
-};
-use tokio_tungstenite::{
-    WebSocketStream,
-    tungstenite::{
-        Message,
-        protocol::{
-            CloseFrame,
-            frame::{
-                Frame,
-                coding::{CloseCode, Data, OpCode},
-            },
-        },
-    },
-};
+use tokio::sync::Notify;
 
 #[derive(Default)]
-pub(crate) struct Identity {
-    pub id: String,
-    pub username: String,
-    pub token: String,
-    pub room: Weak<Room>,
-    pub pending: Weak<Room>,
-    pub affiliation_started: bool,
-    pub capabilities_set: bool,
+enum Affiliation {
+    #[default]
+    None,
+    Pending(Weak<Room>),
+    Member(Weak<Room>),
+}
+struct Identity {
+    id: String,
+    username: String,
+    affiliation: Affiliation,
 }
 
-pub struct QueuedPong {
-    pub payload: pb::PongPayload,
-    pub request_id: u64,
+pub(crate) struct Capabilities {
+    pub compression: bool,
+    pub features: Vec<&'static str>,
 }
+
 #[derive(Default)]
-pub struct OutboundQueue {
-    pub messages: VecDeque<Bytes>,
-    pub pongs: VecDeque<QueuedPong>,
-    pub queued_bytes: usize,
+struct Outbound {
+    messages: VecDeque<Bytes>,
+    queued_bytes: usize,
+    pong: Option<(pb::PongPayload, u64)>,
     last_sync: Option<Instant>,
-    pub(crate) close: Option<(u16, &'static str)>,
+    closed: bool,
+    close_frame: Option<(u16, &'static str)>,
 }
 
+pub(crate) enum Outgoing {
+    Message(Bytes),
+    /// The queue is drained and the connection must end, with a close frame if there is one.
+    Close(Option<(u16, &'static str)>),
+}
+
+/// One WebSocket connection. Handlers queue messages here and never wait for the network.
 pub struct Client {
     pub connection_id: u64,
-    pub source: String,
+    pub source: IpAddr,
     pub tier: UaTier,
+    /// The policy in force when the client connected.
     pub policy: Arc<UaPolicy>,
-    pub(crate) identity: RwLock<Identity>,
-    pub outbound: Mutex<OutboundQueue>,
-    pub notify: Notify,
-    pub abort: Notify,
-    closed: AtomicBool,
-    pub(crate) aborted: AtomicBool,
-    pub(crate) framed: AtomicBool,
-    peer_closed: AtomicBool,
-    compression: AtomicBool,
-    features: AtomicU16,
+    pub(crate) capabilities: OnceLock<Capabilities>,
+    identity: Mutex<Identity>,
+    outbound: Mutex<Outbound>,
+    wake: Notify,
+    /// Ends the connection without draining it. Only the connection task waits here.
+    pub(crate) abort: Notify,
+    /// Round trip of the latest WebSocket ping, or 0 before the first one.
     pub rtt_ms: AtomicI64,
-    pub last_ping_sent: AtomicI64,
+}
+impl fmt::Debug for Client {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_tuple("Client").field(&self.connection_id).finish()
+    }
 }
 impl Client {
     pub fn new(
         connection_id: u64,
         id: String,
-        source: String,
+        source: IpAddr,
         policy: Arc<UaPolicy>,
         tier: UaTier,
     ) -> Arc<Self> {
@@ -90,92 +87,101 @@ impl Client {
             source,
             tier,
             policy,
-            identity: RwLock::new(Identity {
+            capabilities: OnceLock::new(),
+            identity: Mutex::new(Identity {
                 id,
-                ..Identity::default()
+                username: String::new(),
+                affiliation: Affiliation::None,
             }),
             outbound: Mutex::default(),
-            notify: Notify::new(),
+            wake: Notify::new(),
             abort: Notify::new(),
-            closed: AtomicBool::new(false),
-            aborted: AtomicBool::new(false),
-            framed: AtomicBool::new(false),
-            peer_closed: AtomicBool::new(false),
-            compression: AtomicBool::new(true),
-            features: AtomicU16::new(0),
             rtt_ms: AtomicI64::new(0),
-            last_ping_sent: AtomicI64::new(0),
         })
     }
+
     pub fn id(&self) -> String {
-        self.identity.read().id.clone()
+        self.identity.lock().id.clone()
+    }
+    pub(crate) fn set_id(&self, id: String) {
+        self.identity.lock().id = id;
     }
     pub fn username(&self) -> String {
-        self.identity.read().username.clone()
+        self.identity.lock().username.clone()
     }
     pub fn room(&self) -> Option<Arc<Room>> {
-        self.identity.read().room.upgrade()
+        match &self.identity.lock().affiliation {
+            Affiliation::Member(room) => room.upgrade(),
+            _ => None,
+        }
     }
     pub fn pending_room(&self) -> Option<Arc<Room>> {
-        self.identity.read().pending.upgrade()
+        match &self.identity.lock().affiliation {
+            Affiliation::Pending(room) => room.upgrade(),
+            _ => None,
+        }
     }
-    pub fn is_closed(&self) -> bool {
-        self.closed.load(Ordering::Acquire)
+    pub(crate) fn require_unaffiliated(&self, in_room: &str, pending: &str) -> AppResult {
+        if self.room().is_some() {
+            Err(error("already_in_room", in_room))
+        } else if self.pending_room().is_some() {
+            Err(error("already_pending", pending))
+        } else {
+            Ok(())
+        }
     }
-    pub fn compression(&self) -> bool {
-        self.compression.load(Ordering::Relaxed)
+    pub(crate) fn set_pending(&self, room: &Arc<Room>, username: String) {
+        let mut identity = self.identity.lock();
+        identity.username = username;
+        identity.affiliation = Affiliation::Pending(Arc::downgrade(room));
+    }
+    pub(crate) fn set_member(&self, room: &Arc<Room>, id: &str, username: &str) {
+        *self.identity.lock() = Identity {
+            id: id.into(),
+            username: username.into(),
+            affiliation: Affiliation::Member(Arc::downgrade(room)),
+        };
+    }
+    pub(crate) fn clear_affiliation(&self) {
+        self.identity.lock().affiliation = Affiliation::None;
+    }
+
+    pub fn has_feature(&self, feature: &str) -> bool {
+        self.capabilities
+            .get()
+            .is_some_and(|capabilities| capabilities.features.contains(&feature))
+    }
+    /// Clients that never negotiated predate capabilities and accept compression.
+    fn compression(&self) -> bool {
+        self.capabilities.get().is_none_or(|c| c.compression)
     }
     pub fn can_host(&self) -> bool {
         self.tier == UaTier::Allow && !self.is_closed()
     }
-    pub fn has_feature(&self, flag: FeatureFlags) -> bool {
-        self.features.load(Ordering::Relaxed) & flag.bits() != 0
+    pub fn is_closed(&self) -> bool {
+        self.outbound.lock().closed
     }
-    pub(crate) fn configure(&self, compression: bool, features: FeatureFlags) {
-        self.compression.store(compression, Ordering::Relaxed);
-        self.features.store(features.bits(), Ordering::Relaxed);
-    }
-    pub fn enqueue(&self, data: Bytes) -> bool {
-        let payload_len = data.len();
-        let data = if self.framed.load(Ordering::Relaxed) {
-            crate::websocket::frame(&data)
-        } else {
-            data
-        };
-        self.enqueue_data(data, payload_len)
-    }
-    fn enqueue_frame(&self, frame: Bytes) -> bool {
-        let header = crate::websocket::header_len(&frame);
-        let payload_len = frame.len() - header;
-        let data = if self.framed.load(Ordering::Relaxed) {
-            frame
-        } else {
-            frame.slice(header..)
-        };
-        self.enqueue_data(data, payload_len)
-    }
-    fn enqueue_data(&self, data: Bytes, payload_len: usize) -> bool {
-        let mut queue = self.outbound.lock();
-        if self.is_closed() {
+
+    /// Returns false when the connection is closed. A client that stops reading is disconnected
+    /// rather than skipped, because it would miss state changes.
+    pub fn enqueue(&self, message: Bytes) -> bool {
+        let mut outbound = self.outbound.lock();
+        if outbound.closed {
             return false;
         }
-        if queue.messages.len() >= SEND_QUEUE_CAPACITY
-            || queue.queued_bytes.saturating_add(payload_len) > MAX_SEND_QUEUE_BYTES
+        if outbound.messages.len() >= SEND_QUEUE_CAPACITY
+            || outbound.queued_bytes + message.len() > MAX_SEND_QUEUE_BYTES
         {
-            self.closed.store(true, Ordering::Release);
-            self.aborted.store(true, Ordering::Release);
-            drop(queue);
+            outbound.closed = true;
             self.abort.notify_one();
-            self.notify.notify_one();
             return false;
         }
-        queue.queued_bytes += payload_len;
-        queue.messages.push_back(data);
-        drop(queue);
-        self.notify.notify_one();
+        outbound.queued_bytes += message.len();
+        outbound.messages.push_back(message);
+        self.wake.notify_one();
         true
     }
-    pub fn send_payload(&self, kind: &str, payload: impl AsRef<[u8]>, request_id: u64) -> bool {
+    pub fn send_payload(&self, kind: &str, payload: impl Into<Bytes>, request_id: u64) -> bool {
         self.enqueue(wire::encode_envelope(
             kind,
             payload,
@@ -183,303 +189,104 @@ impl Client {
             self.compression(),
         ))
     }
-    pub fn send<M: prost::Message>(&self, kind: &str, payload: &M, request_id: u64) -> bool {
+    pub fn send<M: Message>(&self, kind: &str, payload: &M, request_id: u64) -> bool {
         self.send_payload(kind, payload.encode_to_vec(), request_id)
     }
-    pub fn queue_pong(&self, payload: pb::PongPayload, request_id: u64) {
-        let mut queue = self.outbound.lock();
-        if !self.is_closed() && queue.pongs.len() < PONG_QUEUE_CAPACITY {
-            queue.pongs.push_back(QueuedPong {
-                payload,
-                request_id,
-            });
-        }
-        drop(queue);
-        self.notify.notify_one();
+    /// Pongs overtake queued messages, and their send time is stamped when they leave.
+    pub(crate) fn queue_pong(&self, pong: pb::PongPayload, request_id: u64) {
+        self.outbound.lock().pong = Some((pong, request_id));
+        self.wake.notify_one();
     }
-    pub fn allow_sync_response(&self, now: Instant) -> bool {
-        let mut queue = self.outbound.lock();
-        if self.is_closed()
-            || queue.messages.len() >= SEND_QUEUE_CAPACITY
-            || queue
+    pub(crate) fn allow_sync_response(&self, now: Instant) -> bool {
+        let mut outbound = self.outbound.lock();
+        if outbound.closed
+            || outbound
                 .last_sync
                 .is_some_and(|last| now.duration_since(last) < SYNC_RESPONSE_INTERVAL)
         {
             return false;
         }
-        queue.last_sync = Some(now);
+        outbound.last_sync = Some(now);
         true
     }
+
+    /// Delivers everything queued so far, then closes with this code.
     pub fn close(&self, code: u16, reason: &'static str) {
-        let mut queue = self.outbound.lock();
-        if !self.closed.swap(true, Ordering::AcqRel) {
-            queue.close = Some((code, reason));
+        let mut outbound = self.outbound.lock();
+        if !outbound.closed {
+            outbound.closed = true;
+            outbound.close_frame = Some((code, reason));
         }
-        drop(queue);
-        self.notify.notify_one();
+        self.wake.notify_one();
     }
     pub fn hard_close(&self) {
-        self.close(0, "");
-        self.aborted.store(true, Ordering::Release);
+        self.outbound.lock().closed = true;
         self.abort.notify_one();
-        self.notify.notify_one();
     }
-    pub fn take_message(&self) -> Option<Bytes> {
-        let mut queue = self.outbound.lock();
-        let data = queue.messages.pop_front()?;
-        let data = if self.framed.load(Ordering::Relaxed) {
-            let header = crate::websocket::header_len(&data);
-            data.slice(header..)
-        } else {
-            data
-        };
-        queue.queued_bytes -= data.len();
-        Some(data)
-    }
-    pub fn take_pong(&self, server: &Server) -> Option<Bytes> {
-        let mut pong = self.outbound.lock().pongs.pop_front()?;
-        pong.payload.server_send_time = server.now_ms();
+
+    pub fn take_pong(&self, now_ms: i64) -> Option<Bytes> {
+        let (mut pong, request_id) = self.outbound.lock().pong.take()?;
+        pong.server_send_time = now_ms;
         Some(wire::encode_envelope(
             MSG_TYPE_PONG,
-            wire::encode_pong(&pong.payload),
-            pong.request_id,
-            self.compression(),
+            pong.encode_to_vec(),
+            request_id,
+            false,
         ))
     }
-}
-
-#[derive(Default)]
-pub(crate) struct RateWindow {
-    start: Option<Instant>,
-    count: usize,
-    pub(crate) notified: bool,
-}
-impl RateWindow {
-    pub(crate) fn accept(&mut self, now: Instant) -> bool {
-        if self
-            .start
-            .is_none_or(|start| now.duration_since(start) >= MESSAGE_RATE_WINDOW)
-        {
-            self.start = Some(now);
-            self.count = 0;
-            self.notified = false;
-        }
-        if self.count >= MAX_MESSAGES_PER_WINDOW {
-            return false;
-        }
-        self.count += 1;
-        true
+    pub fn take_message(&self) -> Option<Bytes> {
+        let mut outbound = self.outbound.lock();
+        let message = outbound.messages.pop_front()?;
+        outbound.queued_bytes -= message.len();
+        Some(message)
     }
-}
-
-pub async fn run_connection<S>(server: Arc<Server>, client: Arc<Client>, socket: WebSocketStream<S>)
-where
-    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
-{
-    let (mut sink, mut stream) = socket.split();
-    let writer_server = server.clone();
-    let writer_client = client.clone();
-    let mut writer = tokio::spawn(async move {
-        let client = writer_client;
-        let mut next_ping = TokioInstant::now() + PING_INTERVAL;
-        let mut pending = 0usize;
+    pub(crate) async fn next_outgoing(&self, now_ms: impl Fn() -> i64) -> Outgoing {
         loop {
-            if client.aborted.load(Ordering::Acquire) {
-                break;
+            if let Some(message) = self.take_pong(now_ms()).or_else(|| self.take_message()) {
+                return Outgoing::Message(message);
             }
-            if client.peer_closed.load(Ordering::Acquire) {
-                let _ = timeout(WRITE_TIMEOUT, sink.flush()).await;
-                break;
-            }
-            // Every regular frame yields to all queued clock samples and due control pings.
-            let message = if let Some(data) = client.take_pong(&writer_server) {
-                Some(Message::Binary(data))
-            } else if TokioInstant::now() >= next_ping {
-                next_ping = TokioInstant::now() + PING_INTERVAL;
-                client
-                    .last_ping_sent
-                    .store(writer_server.now_ms(), Ordering::Relaxed);
-                Some(Message::Ping(Bytes::new()))
-            } else {
-                client.take_message().map(Message::Binary)
-            };
-            if let Some(message) = message {
-                let written = timeout(WRITE_TIMEOUT, async {
-                    if let Message::Binary(data) = &message
-                        && data.len() > 32 * 1024
-                    {
-                        // Fragment large snapshots to respect the bounded transport write buffer.
-                        for offset in (0..data.len()).step_by(32 * 1024) {
-                            let end = (offset + 32 * 1024).min(data.len());
-                            let opcode = if offset == 0 {
-                                Data::Binary
-                            } else {
-                                Data::Continue
-                            };
-                            sink.feed(Message::Frame(Frame::message(
-                                data.slice(offset..end),
-                                OpCode::Data(opcode),
-                                end == data.len(),
-                            )))
-                            .await?;
-                        }
-                    } else {
-                        sink.feed(message).await?;
-                    }
-                    Ok::<_, tokio_tungstenite::tungstenite::Error>(())
-                })
-                .await;
-                if !matches!(written, Ok(Ok(()))) {
-                    break;
+            {
+                let outbound = self.outbound.lock();
+                if outbound.closed && outbound.messages.is_empty() {
+                    return Outgoing::Close(outbound.close_frame);
                 }
-                pending += 1;
-                let empty = {
-                    let queue = client.outbound.lock();
-                    queue.messages.is_empty() && queue.pongs.is_empty()
-                };
-                if empty || pending >= 32 {
-                    if !matches!(timeout(WRITE_TIMEOUT, sink.flush()).await, Ok(Ok(()))) {
-                        break;
-                    }
-                    pending = 0;
-                }
-                continue;
             }
-            if client.is_closed() {
-                let close = client.outbound.lock().close;
-                let frame = close.and_then(|(code, reason)| {
-                    (code != 0).then(|| CloseFrame {
-                        code: CloseCode::from(code),
-                        reason: reason.into(),
-                    })
-                });
-                let _ = timeout(WRITE_TIMEOUT, sink.send(Message::Close(frame))).await;
-                break;
-            }
-            tokio::select! { biased;
-                _ = client.abort.notified() => break,
-                _ = client.notify.notified() => {},
-                _ = tokio::time::sleep_until(next_ping) => {},
-            }
-            // Reading a peer control ping schedules Tungstenite's automatic pong.
-            if !matches!(timeout(WRITE_TIMEOUT, sink.flush()).await, Ok(Ok(()))) {
-                break;
-            }
-        }
-        client.hard_close();
-    });
-    let mut deadline = TokioInstant::now() + READ_TIMEOUT;
-    let mut rate = RateWindow::default();
-    loop {
-        let next = tokio::select! { biased;
-            _ = client.abort.notified() => break,
-            next = timeout_at(deadline, stream.next()) => next,
-        };
-        let received_at = server.now_ms();
-        let message = match next {
-            Ok(Some(Ok(message))) => message,
-            _ => break,
-        };
-        match message {
-            Message::Binary(data) => {
-                if !rate.accept(Instant::now()) {
-                    if !rate.notified {
-                        rate.notified = true;
-                        client.send(
-                            MSG_TYPE_ERROR,
-                            &pb::ErrorPayload {
-                                code: "rate_limited".into(),
-                                message: "Too many messages".into(),
-                            },
-                            0,
-                        );
-                    }
-                    continue;
-                }
-                deadline = TokioInstant::now() + READ_TIMEOUT;
-                server.handle_message(&client, data, received_at).await;
-            }
-            Message::Text(data) => {
-                if !rate.accept(Instant::now()) {
-                    if !rate.notified {
-                        rate.notified = true;
-                        client.send(
-                            MSG_TYPE_ERROR,
-                            &pb::ErrorPayload {
-                                code: "rate_limited".into(),
-                                message: "Too many messages".into(),
-                            },
-                            0,
-                        );
-                    }
-                    continue;
-                }
-                deadline = TokioInstant::now() + READ_TIMEOUT;
-                server
-                    .handle_message(
-                        &client,
-                        Bytes::copy_from_slice(data.as_bytes()),
-                        received_at,
-                    )
-                    .await;
-            }
-            Message::Pong(_) => {
-                let sent = client.last_ping_sent.load(Ordering::Relaxed);
-                if sent > 0 {
-                    client
-                        .rtt_ms
-                        .store(received_at.saturating_sub(sent).max(1), Ordering::Relaxed);
-                }
-                deadline = TokioInstant::now() + READ_TIMEOUT;
-            }
-            Message::Ping(_) => {
-                client.notify.notify_one();
-            }
-            Message::Close(_) => {
-                client.peer_closed.store(true, Ordering::Release);
-                client.notify.notify_one();
-                let _ = timeout(WRITE_TIMEOUT, &mut writer).await;
-                break;
-            }
-            Message::Frame(_) => {}
+            self.wake.notified().await;
         }
     }
-    client.hard_close();
-    server.remove_client(&client).await;
-    writer.abort();
-    if !writer.is_finished() {
-        let _ = writer.await;
+    pub(crate) fn record_rtt(&self, rtt_ms: i64) {
+        self.rtt_ms.store(rtt_ms.max(1), Ordering::Relaxed);
     }
 }
 
-pub fn broadcast_with(clients: &[Arc<Client>], kind: &str, encode: impl Fn(&Client) -> Bytes) {
-    let mut variants: Vec<(bool, UaTier, &str, Bytes)> = Vec::new();
+/// Encodes once for every group of clients that receives identical bytes.
+pub(crate) fn broadcast_with<'a, B: Into<Bytes>>(
+    clients: impl IntoIterator<Item = &'a Arc<Client>>,
+    kind: &str,
+    encode: impl Fn(&Client) -> B,
+) {
+    let mut variants = Vec::new();
     for client in clients {
-        let title = if matches!(client.tier, UaTier::Advert | UaTier::Rickroll) {
-            client.policy.advert_title.as_str()
-        } else {
-            ""
+        let title = client
+            .tier
+            .rewrites_titles()
+            .then_some(&client.policy.advert_title);
+        let variant = (client.compression(), client.tier, title);
+        let message = match variants.iter().find(|(key, _)| *key == variant) {
+            Some((_, message)) => Bytes::clone(message),
+            None => {
+                let message = wire::encode_envelope(kind, encode(client), 0, variant.0);
+                variants.push((variant, message.clone()));
+                message
+            }
         };
-        let compression = client.compression();
-        let data = if let Some((_, _, _, data)) = variants
-            .iter()
-            .find(|(c, t, a, _)| *c == compression && *t == client.tier && *a == title)
-        {
-            data.clone()
-        } else {
-            let data = crate::websocket::frame(&wire::encode_envelope(
-                kind,
-                encode(client),
-                0,
-                compression,
-            ));
-            variants.push((compression, client.tier, title, data.clone()));
-            data
-        };
-        client.enqueue_frame(data);
+        client.enqueue(message);
     }
 }
-pub fn broadcast<M: prost::Message>(clients: &[Arc<Client>], kind: &str, payload: &M) {
-    let payload: Bytes = payload.encode_to_vec().into();
-    broadcast_with(clients, kind, |_| payload.clone());
+pub fn broadcast<'a, M: Message>(
+    clients: impl IntoIterator<Item = &'a Arc<Client>>,
+    kind: &str,
+    payload: &M,
+) {
+    broadcast_with(clients, kind, |_| payload.encode_to_vec());
 }
