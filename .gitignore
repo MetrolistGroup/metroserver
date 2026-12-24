@@ -1,8 +1,6 @@
 /target/
-/metroserver
+/ua_policy.json
 *.db
 *.db-*
 *.db.*
-server_state.json
-coverage.out
 .zvec-grep/
