@@ -6,6 +6,12 @@ WORKDIR /build
 
 COPY Cargo.toml Cargo.lock build.rs ./
 COPY metroproto ./metroproto
+# Dependencies get their own layer, so a source change does not recompile them.
+RUN mkdir src && echo 'fn main() {}' > src/main.rs && touch src/lib.rs && \
+    cargo build --release --locked && \
+    cargo clean --release --package metroserver && \
+    rm -r src
+
 COPY src ./src
 RUN cargo build --release --locked
 
